@@ -11,7 +11,7 @@ export const name = 'whalemeeting'
 export const inject = ['tools', 'agents', 'webServer', 'sessionController']
 
 const HERE = dirname(fileURLToPath(import.meta.url))
-const PLUGIN_VERSION = '0.1.0'
+const PLUGIN_VERSION = '0.1.1'
 const DATA_ROOT = process.env.WHALEMEETING_DATA_DIR || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'whalemeeting-data')
 const DEV_TOKEN = randomBytes(18).toString('hex')
 const MAX_MESSAGES_PER_WAIT = 5
@@ -44,6 +44,7 @@ const DEFAULT_NORMS = [
   '同一时间最多只允许一个会话使用 computer use。',
   '若自己同工作区有多名成员参会：使用 computer use，或操作同一文件/端口/git 前，先发消息告知其他成员。',
   '各主会话之间平等对话，不分等级。',
+  '需要用户回答、确认或授权时，优先使用 ask_user_question 工具；需要给用户留言、提交待阅时，使用 conference_send 的 to:"user"（进入用户待阅）。不要只在普通回复正文里向用户提问或等待用户切屏。',
 ]
 const CHECKPOINT_HEARTBEAT_MS = Math.max(50, Number(process.env.WHALEMEETING_HEARTBEAT_MS) || 30000)
 const NETWORK_FAILURE_CODES = new Set(['TRANSPORT', 'STREAM_CLOSED', 'TIMEOUT', 'RATE_LIMIT', 'SERVER'])
@@ -96,6 +97,7 @@ export function apply(ctx) {
     turnText: new Map(),
     timers: new Map(),    // meetingId -> public-pool reminder setInterval handle
     timeTimers: new Map(), // meetingId -> time-limit / host-idle reminder setInterval handle
+    softSteerQueue: new Map(), // sessionId -> queued plugin reminders (drained via native steer at turn-stopping)
     waitQueue: [],        // meetingIds in FIFO order for PAUSED(lock_conflict) meetings
     recoveryDone: false,
     recoveryReport: null,
@@ -329,6 +331,100 @@ export function apply(ctx) {
     const t = S.timers.get(m.id)
     if (t) { try { clearInterval(t) } catch { /* ignore */ } S.timers.delete(m.id) }
   }
+  function hasQueuedSoftSteer(sid, key) {
+    const q = S.softSteerQueue.get(sid)
+    return !!(q && q.some((x) => x.key === key))
+  }
+  function enqueueSoftSteer(sid, key, text, payload = {}) {
+    if (!sid || !text || hasQueuedSoftSteer(sid, key)) return false
+    const q = S.softSteerQueue.get(sid) || []
+    q.push({ key, text, payload })
+    S.softSteerQueue.set(sid, q.slice(0, 20))
+    return true
+  }
+  async function drainSoftSteer(sid, agentArg) {
+    if (!sid) return false
+    const q = S.softSteerQueue.get(sid)
+    if (!q || q.length === 0) return false
+    let a = agentArg
+    if (!a) {
+      try { a = await ensureAgent(sid) } catch { return false }
+    }
+    if (!a) return false
+    while (q.length) {
+      const item = q.shift()
+      if (!q.length) S.softSteerQueue.delete(sid)
+      try { if (item.payload?.stillValid && !item.payload.stillValid()) continue } catch { continue }
+      try {
+        a.steer(msgText(item.text))
+        try { item.payload?.onSuccess?.() } catch { /* ignore */ }
+        return true
+      } catch (err) {
+        q.unshift(item); S.softSteerQueue.set(sid, q)
+        try {
+          const mm = item.payload?.meetingId ? S.meetings.get(item.payload.meetingId) : null
+          if (mm) log(mm, { type: 'soft-steer-error', to: sid, key: item.key, error: String(err?.message || err) })
+        } catch { /* ignore */ }
+        return false
+      }
+    }
+    return false
+  }
+  function stageNoticeText(m, st, { started = [], closing = false } = {}) {
+    const name = st.name || st.goal || st.id
+    const resultLine = st.state === 'SKIPPED'
+      ? `已跳过（${st.result || 'skipped'}${st.skippedFromResult ? '；原结果：' + st.skippedFromResult : ''}）`
+      : `${st.state === 'COMPLETED' ? '已完成' : (st.state === 'STOPPED' ? '已停止' : st.state)}（${st.result || st.state}）`
+      + (st.partialReason ? '；原因：' + st.partialReason : '')
+    let tail
+    if (m.state === 'CLOSED') {
+      tail = '本阶段收尾后大会已全部结束并生成结算纪要，可在「往期大会」查看。你不需要继续等待本阶段或大会消息，请结束本轮。'
+    } else if (m.state === 'PAUSED') {
+      tail = m.pauseReason === 'stage_result'
+        ? '阶段结果异常，大会已暂停等待用户处理（重载/跳过/收尾）。请结束本轮，等待后续通知。'
+        : '大会已暂停，等待用户处理；请结束本轮。'
+    } else if (closing) {
+      tail = '本阶段收尾后大会已全部结束并生成结算纪要，可在「往期大会」查看。你不需要继续等待本阶段或大会消息，请结束本轮。'
+    } else if (started && started.length) {
+      const startedTxt = started.map((id) => { const s = stageById(m, id); return s ? `「${s.name || s.goal || id}」（${id}）` : id }).join('、')
+      tail = `下游阶段即将开启：${startedTxt}。若你属于下游阶段，稍后会收到新的 Agenda；否则请结束本轮，无需继续等待本阶段消息。`
+    } else {
+      tail = '大会仍在进行中；若你属于进行中的阶段，请按该阶段 Agenda 继续协作；否则请结束本轮。'
+    }
+    return [
+      `【鲸鱼娘大会·阶段收尾】阶段「${name}」（${st.id}）已收尾。`,
+      `结果：${resultLine}`,
+      '阶段纪要原文：',
+      st.summary || '（无阶段纪要）',
+      '后续：' + tail,
+    ].join('\n')
+  }
+  function planStageAdvance(m) {
+    const started = []
+    for (const st of m.stages) {
+      if (st.state !== 'NOT_STARTED') continue
+      if (predecessors(m, st.id).every((p) => doneForGating(p))) started.push(st.id)
+    }
+    const closing = started.length === 0 && !m.stages.some((s) => s.state === 'ACTIVE' || s.state === 'NOT_STARTED' || s.state === 'STOPPED')
+    return { started, closing }
+  }
+  async function notifyStageConclusion(m, st, { started = [], closing = false } = {}) {
+    // Deliver stage-closing minutes via native steer BEFORE any downstream Agenda is sent,
+    // so an overlapping member always sees the closing notice first (never "new stage starts" then "old stage ended").
+    try {
+      const text = stageNoticeText(m, st, { started, closing })
+      for (const mem of st.members || []) {
+        const sid = mem.sessionId
+        try {
+          const a = await ensureAgent(sid)
+          a.steer(msgText(text))
+          log(m, { type: 'stage-notice', stageId: st.id, to: sid, result: st.result || st.state, delivery: 'steer-before-next-stage' })
+        } catch (err) {
+          try { log(m, { type: 'stage-notice-error', stageId: st.id, to: sid, error: String(err?.message || err) }) } catch { /* ignore */ }
+        }
+      }
+    } catch { /* notification failures must never break stage closing */ }
+  }
   async function publicReminderTick(meetingId) {
     const m = S.meetings.get(meetingId)
     if (!m || m.state !== 'ACTIVE' || !m.enable_public_pool || !m.enable_public_pool_reminder) return
@@ -359,17 +455,26 @@ export function apply(ctx) {
       const stagesTxt = pendingStages.map((x) => `${x.st.goal || x.st.name || x.st.id}（${x.count} 条）`).join('、')
       const first = pendingStages[0]
       const text = `【鲸鱼娘大会】公开池有 ${total} 条新消息（阶段：${stagesTxt}）。是否查看由你决定；可调用 conference_public 查看（stageId=${first.st.id}${pendingStages.length > 1 ? '；其他阶段分别传对应 stageId' : ''}）。此提示不附带正文。`
-      try {
-        const a = await ensureAgent(sid)
-        const mm = S.meetings.get(meetingId)
-        if (!mm || mm.state !== 'ACTIVE') continue
-        a.followup(msgText(text))
-        for (const x of pendingStages) m.publicReminderPos[x.key] = coveredLength
-        log(m, { type: 'public-reminder', to: sid, count: total, stageId: first.st.id, stageIds: pendingStages.map((x) => x.st.id) })
-        changed = true
-      } catch (e) {
-        log(m, { type: 'public-reminder-error', to: sid, error: String(e?.message || e) })
-        // leave cursors untouched on failure so the next tick retries
+      const softKey = `public:${meetingId}`
+      if (hasQueuedSoftSteer(sid, softKey)) continue
+      const queued = enqueueSoftSteer(sid, softKey, text, {
+        meetingId,
+        stillValid: () => {
+          const mm = S.meetings.get(meetingId)
+          return !!(mm && mm.state === 'ACTIVE' && mm.enable_public_pool && mm.enable_public_pool_reminder)
+        },
+        onSuccess: () => {
+          const mm = S.meetings.get(meetingId)
+          if (!mm || mm.state !== 'ACTIVE') return
+          for (const x of pendingStages) mm.publicReminderPos[x.key] = coveredLength
+          log(mm, { type: 'public-reminder', to: sid, count: total, stageId: first.st.id, stageIds: pendingStages.map((x) => x.st.id) })
+          saveState(mm)
+        },
+      })
+      if (!queued) continue
+      changed = true
+      if (!S.busy.has(sid)) {
+        try { await drainSoftSteer(sid) } catch { /* keep queued; turn-stopping or next tick retries */ }
       }
     }
     if (changed) saveState(m)
@@ -1259,6 +1364,7 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
       ...(m.enable_public_pool
         ? ['- 会议工具：conference_send 发消息 / conference_wait 收消息 / conference_status 看状态 / conference_public 读公开池（本会已开启公开池；多阶段并行时读公开池要带 stageId）。']
         : ['- 会议工具：conference_send 发消息（本会未开启公开池：只能用 private 并明确指定接收方，不允许 public）/ conference_wait 收消息 / conference_status 看状态；conference_public 不可用。']),
+      '- 用户沟通：需要用户回答、确认或授权时，优先使用 ask_user_question 工具；需要给用户留言或提交待阅（不要求马上回答）时，用 conference_send 的 to:"user"（进入用户待阅，会在鲸鱼娘大会面板顶部醒目提示，用户可答复或已知悉）。不要只在普通回复正文里向用户提问或等待用户切屏。',
       ...(stage.hostSessionId
         ? ['- 主持人收尾：当本阶段目标已达成或需要结束时，由本阶段主持人调用 conference_complete 提交阶段结果与阶段纪要（result 默认 completed，可选 partial/abandoned/failed/blocked；summary 必填且非空，partial 还必须填 partialReason）。completed/partial 会把阶段标为 COMPLETED，并自动开启下游阶段或自动完成大会收尾；abandoned/failed/blocked 会把阶段标为 STOPPED，大会自动暂停等待用户处理。只有本阶段主持人可调用；其他成员不要调用。']
         : ['- 本阶段没有主持人：阶段收尾与阶段纪要将由用户在 UI 填写；成员不要调用 conference_complete。']),
@@ -1289,6 +1395,8 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
     if (result === 'completed' || result === 'partial') {
       st.state = 'COMPLETED'
       log(m, { type: 'stage-complete', stageId: st.id, result, ...(via ? { via } : {}) })
+      const plan = planStageAdvance(m)
+      await notifyStageConclusion(m, st, plan)
       const started = await advanceMeeting(m)
       if (m.state !== 'CLOSED') saveState(m)
       return { kind: 'advanced', started }
@@ -1298,6 +1406,7 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
     log(m, { type: 'stage-complete', stageId: st.id, result, ...(via ? { via } : {}) })
     log(m, { type: 'auto-pause', stageId: st.id, result })
     saveState(m)
+    await notifyStageConclusion(m, st)
     return { kind: 'paused' }
   }
 
@@ -1326,14 +1435,14 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
 
   reg({
     name: 'conference_send',
-    description: '在鲸鱼娘大会里发一条会议消息。收件人必须是本阶段成员（或特殊值 all / user）。你的身份取自本次工具调用的会话。',
+    description: '在鲸鱼娘大会里发一条会议消息。收件人必须是本阶段成员（或特殊值 all / user）。你的身份取自本次工具调用的会话。需要用户回答、确认或授权时优先使用 ask_user_question 工具；需要给用户留言、请用户稍后处理或等用户回复而不急于当场回答时，用 to:"user" 发成用户待阅（会进入主用户待阅并在鲸鱼娘大会面板顶部醒目提示，用户可答复或已知悉），不要只在普通回复正文里向用户提问/留言让用户切屏找。',
     parameters: {
       type: 'object',
       properties: {
         stageId: { type: 'string', description: '必填。当前阶段的 ID（见阶段公告的 Stage Agenda）；消息所属阶段，也用于成员校验。' },
         to: {
           anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
-          description: "必填。收件人。可填：单个 sessionId；sessionId 字符串数组（可多个，自动去重）；字符串 all 表示本阶段内除你自己和 user 之外的所有会话；字符串 user 表示主用户（进入用户待阅）。填 all 或 user 时不能再带其他值，all 与 user 也不能同时写。显式填的每个 sessionId 必须属于本阶段，否则报错且不发送。",
+          description: "必填。收件人。可填：单个 sessionId；sessionId 字符串数组（可多个，自动去重）；字符串 all 表示本阶段内除你自己和 user 之外的所有会话；字符串 user 表示主用户（进入用户待阅，用户可在鲸鱼娘大会面板顶部醒目提示/待阅弹窗里查看、答复或已知悉）。需要用户回答/确认/授权时优先用 ask_user_question 工具，不要只在普通回复正文里向用户提问；需要给用户留言或请用户稍后处理时用 to:\"user\"。填 all 或 user 时不能再带其他值，all 与 user 也不能同时写。显式填的每个 sessionId 必须属于本阶段，否则报错且不发送。",
         },
         body: { type: 'string', description: '必填。消息正文。' },
         visibility: { type: 'string', enum: ['private', 'public'], description: "可选。private（默认）仅直接收件人可见；public 仅在本会开启公开池（enable_public_pool=true）时可用，还会写入本阶段公开池，本阶段任一成员可用 conference_public 读取。未开启公开池时填 public 会被拒绝。" },
@@ -1912,14 +2021,16 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
           if (action === 'finish_meeting') {
             if (m.state === 'CLOSED' || m.state === 'CLOSING') return send(400, { ok: false, error: 'state=' + m.state })
             m.generation = (m.generation || 0) + 1
+            const closedByFinish = []
             for (const st of m.stages) {
               if (st.state === 'NOT_STARTED') { st.state = 'SKIPPED'; st.skipped = true; st.skippedAt = Date.now(); st.result = 'skipped' }
-              else if (st.state === 'ACTIVE') { st.state = 'STOPPED'; st.endedAt = Date.now(); st.result = 'abandoned'; st.summary = st.summary || '（用户提前收尾，无阶段纪要）' }
+              else if (st.state === 'ACTIVE') { st.state = 'STOPPED'; st.endedAt = Date.now(); st.result = 'abandoned'; st.summary = st.summary || '（用户提前收尾，无阶段纪要）'; closedByFinish.push(st) }
             }
             m.pauseReason = null; m.pauseStageId = null; m.pauseResult = null
             m.finishedByUser = true
             log(m, { type: 'finish-meeting' })
             const file = await finalizeMeeting(m)
+            for (const st of closedByFinish) await notifyStageConclusion(m, st)
             return send(200, { ok: true, meeting: meetingView(m), file })
           }
           if (m.state !== 'PAUSED' || m.pauseReason !== 'stage_result') return send(400, { ok: false, error: 'not paused for stage result' })
@@ -1951,6 +2062,8 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
           st.summary = ''; st.partialReason = ''
           m.state = 'ACTIVE'; m.pauseReason = null; m.pauseStageId = null; m.pauseResult = null
           log(m, { type: 'stage-skipped', stageId: st.id, fromResult: st.skippedFromResult })
+          const plan = planStageAdvance(m)
+          await notifyStageConclusion(m, st, plan)
           const started = await advanceMeeting(m)
           if (m.state !== 'CLOSED') saveState(m)
           return send(200, { ok: true, meeting: meetingView(m), started })
@@ -1961,14 +2074,16 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
           if (m.state === 'CLOSED' || m.state === 'CLOSING') return send(400, { ok: false, error: 'state=' + m.state })
           m.generation = (m.generation || 0) + 1
           const summary = q('summary') || ''
+          const closedByStop = []
           for (const st of m.stages) {
             if (st.state === 'NOT_STARTED') { st.state = 'SKIPPED'; st.skipped = true; st.skippedAt = Date.now(); st.result = 'skipped' }
-            else if (st.state === 'ACTIVE') { st.state = 'STOPPED'; st.endedAt = Date.now(); st.result = 'abandoned'; st.summary = summary || '（用户终止，无阶段纪要）' }
+            else if (st.state === 'ACTIVE') { st.state = 'STOPPED'; st.endedAt = Date.now(); st.result = 'abandoned'; st.summary = summary || '（用户终止，无阶段纪要）'; closedByStop.push(st) }
           }
           m.pauseReason = null; m.pauseStageId = null; m.pauseResult = null
           m.stoppedByUser = true
           log(m, { type: 'stopped' })
           const file = await finalizeMeeting(m)
+          for (const st of closedByStop) await notifyStageConclusion(m, st)
           return send(200, { ok: true, meeting: meetingView(m), file })
         }
         return send(404, { ok: false, error: 'unknown action' })
@@ -2598,6 +2713,14 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
     } catch { /* ignore */ }
   })
   disposers.push(offSessionEvent)
+  const offTurnStopping = ctx.on('agent/turn-stopping', ({ agent } = {}) => {
+    try {
+      const sid = sidOf(agent)
+      if (!sid || !agent) return
+      void drainSoftSteer(sid, agent)
+    } catch { /* ignore */ }
+  })
+  disposers.push(offTurnStopping)
 
   let disposed = false
   let heartbeatTimer = null
@@ -2614,6 +2737,7 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
       S.timers.clear()
       for (const t of S.timeTimers.values()) { try { clearInterval(t) } catch { /* ignore */ } }
       S.timeTimers.clear()
+      S.softSteerQueue.clear()
       for (const h of S.handles.values()) { try { void h.dispose?.() } catch { /* ignore */ } }
     })
   }

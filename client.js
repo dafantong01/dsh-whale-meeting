@@ -41,6 +41,7 @@ window.__ModuleLoader__.load({
       '同一时间最多只允许一个会话使用 computer use。',
       '若自己同工作区有多名成员参会：使用 computer use，或操作同一文件/端口/git 前，先发消息告知其他成员。',
       '各主会话之间平等对话，不分等级。',
+      '需要用户回答、确认或授权时，优先使用 ask_user_question 工具；需要给用户留言、提交待阅时，使用 conference_send 的 to:"user"（进入用户待阅）。不要只在普通回复正文里向用户提问或等待用户切屏。',
     ]
     // =====================================================================
     // 数据适配层（真实 · host authenticated UI API，dev18+）
@@ -139,6 +140,15 @@ window.__ModuleLoader__.load({
         hasPending() {
           if (!snapshot) return false
           return (snapshot.meetings || []).some((m) => m.state === 'PAUSED' || (m.userInboxCount || 0) > 0 || !!m.settlementError)
+        },
+        pendingInboxSummary() {
+          const list = []
+          let total = 0
+          for (const m of ((snapshot && snapshot.meetings) || [])) {
+            const c = Number(m.userInboxCount) || 0
+            if (c > 0) { total += c; list.push({ id: m.id, title: m.title || m.id, count: c, state: m.state }) }
+          }
+          return { total, meetings: list }
         },
         subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) },
 
@@ -1072,7 +1082,12 @@ window.__ModuleLoader__.load({
       const viewStage = stages.find((s) => s.id === viewStageId) || activeStage || stages[0] || null
       const nameOf = (sid) => { const m = (meeting.members || []).find((x) => x.sessionId === sid); return m ? m.title : (shortSid(sid) || sid) }
       const msgs = meeting.messages || []
-      const stageMsgs = msgs.filter((m) => viewStage && m.stageId === viewStage.id)
+      // 运行视图消息队列：最新在上（host 按时间升序下发，这里按 ts 倒序并保持同毫秒的稳定顺序）。
+      const stageMsgs = msgs
+        .map((m, i) => ({ m, i }))
+        .filter(({ m }) => viewStage && m.stageId === viewStage.id)
+        .sort((a, b) => ((b.m.ts || 0) - (a.m.ts || 0)) || (b.i - a.i))
+        .map(({ m }) => m)
       const MSG_LIMIT = 50
       const msgRow = (m) => {
         const msState = MSG_STATE[m.state] || { label: m.state, tone: 'idle' }
@@ -1166,7 +1181,7 @@ window.__ModuleLoader__.load({
           footer: [h('button', { key: 'c', className: 'wm-btn', onClick: () => setStageMinutes(null) }, '关闭')],
         }, h('div', { className: 'wm-pre', style: { maxHeight: '64vh', overflowY: 'auto', overflowX: 'auto', paddingRight: 8, whiteSpace: 'pre-wrap' } }, stageMinutes.text)) : null,
         allMsgsOpen ? h(Modal, {
-          title: '全部消息 · ' + (viewStage ? viewStage.title : '') + '（' + stageMsgs.length + ' 条）', onClose: () => setAllMsgsOpen(false), width: 920,
+          title: '全部消息 · ' + (viewStage ? viewStage.title : '') + '（' + stageMsgs.length + ' 条 · 最新在上）', onClose: () => setAllMsgsOpen(false), width: 920,
           footer: [h('button', { key: 'c', className: 'wm-btn', onClick: () => setAllMsgsOpen(false) }, '关闭')],
         }, h('div', { style: { maxHeight: '65vh', overflowY: 'auto', overflowX: 'auto', paddingRight: 4 } }, h('table', { className: 'wm-table' },
           h('thead', null, h('tr', null, ['消息', '发件 → 收件', '可见性', '投递状态', '回执'].map((t) => h('th', { key: t }, t)))),
@@ -1188,6 +1203,12 @@ window.__ModuleLoader__.load({
             h('button', { key: 's', className: 'wm-btn primary', disabled: acting === 'finish', onClick: async () => { await runAction('finish', () => api.finishMeeting(meeting.id)); setConfirmFinish(false) } }, acting === 'finish' ? '收尾中…' : '确认收尾'),
           ],
         }, h('div', { className: 'wm-pre' }, '所有阶段都已完成收尾，确认后将生成结算纪要、写入往期记录并释放会话锁（不可撤销）。')) : null,
+
+        (viewStage && api.getUserInbox(meeting.id, viewStage.id).length > 0) ? h('div', { className: 'wm-inbox-banner', role: 'status', 'aria-live': 'polite' },
+          h('div', null,
+            h('div', { className: 'wm-inbox-title' }, '🔔 用户待阅：' + api.getUserInbox(meeting.id, viewStage.id).length + ' 条消息等你处理'),
+            h('div', { className: 'wm-inbox-sub' }, '本阶段有会话发给你待阅消息；打开「用户待阅」查看并答复或「已知悉」。')),
+          h('button', { className: 'wm-btn primary', onClick: () => setInboxOpen(true) }, '查看并处理用户待阅 →')) : null,
 
         actionError ? h('div', { className: 'wm-error', role: 'alert', style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 } },
           h('span', null, '⚠ 操作失败：' + actionError),
@@ -1317,7 +1338,7 @@ window.__ModuleLoader__.load({
 
         h('div', { className: 'wm-card' },
           h('div', { className: 'wm-between', style: { marginBottom: 10, alignItems: 'center' } },
-            h('div', { className: 'wm-card-title', style: { margin: 0 } }, '消息队列 / 投递状态（本阶段' + (viewStage ? ' · ' + viewStage.title : '') + '）'),
+            h('div', { className: 'wm-card-title', style: { margin: 0 } }, '消息队列 / 投递状态（本阶段' + (viewStage ? ' · ' + viewStage.title : '') + ' · 最新在上）'),
             h('div', { className: 'wm-flex' },
               h('button', { className: 'wm-btn small', disabled: !canSendStage, title: canSendStage ? '经插件转达给本阶段会话（发送方：用户）' : '仅进行中的大会与阶段可以发送消息', onClick: () => setSendOpen(true) }, '发送消息'),
               h('button', { className: 'wm-btn small', disabled: !viewStage, title: viewStage ? ('当前阶段/本会待阅 ' + api.getUserInbox(meeting.id, viewStage.id).length + ' 条') : '', onClick: () => setInboxOpen(true) }, '用户待阅'))),
@@ -1326,7 +1347,7 @@ window.__ModuleLoader__.load({
               h('thead', null, h('tr', null, ['消息', '发件 → 收件', '可见性', '投递状态', '回执'].map((t) => h('th', { key: t }, t)))),
               h('tbody', null, stageMsgs.slice(0, MSG_LIMIT).map(msgRow))),
             stageMsgs.length > MSG_LIMIT ? h('div', { style: { paddingTop: 8, textAlign: 'center' } },
-              h('button', { className: 'wm-btn', onClick: () => setAllMsgsOpen(true) }, '查看更多（共 ' + stageMsgs.length + ' 条，当前显示前 ' + MSG_LIMIT + ' 条）')) : null
+              h('button', { className: 'wm-btn', onClick: () => setAllMsgsOpen(true) }, '查看更多（共 ' + stageMsgs.length + ' 条，当前显示最新 ' + MSG_LIMIT + ' 条）')) : null
           ) : h('div', { className: 'wm-empty' }, '还没有消息。'))
       )
     }
@@ -1497,7 +1518,8 @@ window.__ModuleLoader__.load({
         setRetrying(true)
         Promise.resolve(api.refresh()).then(() => setRetrying(false), () => setRetrying(false))
       }
-      const ver = String(status.version || '0.1.0').replace(/^v/, '')
+      const ver = String(status.version || '0.1.1').replace(/^v/, '')
+      const pendingInbox = api.pendingInboxSummary ? api.pendingInboxSummary() : { total: 0, meetings: [] }
       let body
       if (!loaded) {
         body = h('div', { className: 'wm-card' },
@@ -1524,6 +1546,12 @@ window.__ModuleLoader__.load({
             h('div', { className: 'wm-flex' },
               h('span', { className: 'wm-pill ' + (status.error ? 'warn' : (loaded ? 'ok' : '')) }, status.error ? '同步失败' : (loaded ? '实时连接' : '连接中…')),
               h('span', { className: 'wm-pill' }, 'DSH 0.3.0-rc.5'))),
+          pendingInbox.total > 0 ? h('div', { className: 'wm-inbox-banner', role: 'status', 'aria-live': 'polite' },
+            h('div', null,
+              h('div', { className: 'wm-inbox-title' }, '🔔 用户待阅：' + pendingInbox.total + ' 条消息等你处理'),
+              h('div', { className: 'wm-inbox-sub' }, '有会话通过大会向你发来待阅消息；点下面的按钮进入对应大会，查看并答复或「已知悉」。')),
+            h('div', { className: 'wm-flex', style: { flexWrap: 'wrap', gap: 6 } }, pendingInbox.meetings.map((pm) =>
+              h('button', { key: pm.id, className: 'wm-btn small primary', title: '进入「' + pm.title + '」运行视图处理 ' + pm.count + ' 条用户待阅', onClick: () => { setRunMeetingId(pm.id); setTab('run') } }, (pm.title || pm.id) + ' · ' + pm.count + ' 条 →')))) : null,
           h('div', { className: 'wm-tabs' }, TABS.map((t) => h('button', {
             key: t.id, className: 'wm-tab' + (tab === t.id ? ' on' : ''), onClick: () => setTab(t.id),
           }, t.label))),
@@ -1538,6 +1566,9 @@ window.__ModuleLoader__.load({
       '.wm-root{height:100%;overflow:auto;box-sizing:border-box;padding:26px 30px 48px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-family:inherit;font-size:13.5px;line-height:1.55}',
       '.wm-inner{max-width:1040px;margin:0 auto}',
       '.wm-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}',
+      '.wm-inbox-banner{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:12px;padding:10px 14px;border-radius:10px;border:1px solid var(--dsw-alias-state-warn-primary);border-left:4px solid var(--dsw-alias-state-warn-primary);background:var(--dsw-alias-bg-layer-1)}',
+      '.wm-inbox-title{font-weight:700;font-size:13.5px;color:var(--dsw-alias-label-primary)}',
+      '.wm-inbox-sub{font-size:12px;color:var(--dsw-alias-label-secondary);margin-top:2px}',
       '.wm-h1{margin:0;font-size:22px;font-weight:650;letter-spacing:.2px}',
       '.wm-sub{margin-top:6px;color:var(--dsw-alias-label-secondary);font-size:12.5px}',
       '.wm-tag{display:inline-block;font-size:11px;padding:2px 8px;border:1px solid var(--dsw-alias-border-l2);border-radius:999px;color:var(--dsw-alias-label-secondary);margin-left:8px;vertical-align:middle}',
@@ -1639,7 +1670,9 @@ window.__ModuleLoader__.load({
       const [, force] = useState(0)
       useEffect(() => api.subscribe(() => force((x) => x + 1)), [])
       if (!api.hasPending || !api.hasPending()) return null
-      return h('span', { title: '有待处理的信息', 'aria-hidden': 'true', style: { display: 'inline-block', width: 7, height: 7, borderRadius: '50%', background: 'var(--dsw-alias-state-warn-primary)', marginLeft: 4 } })
+      const summary = api.pendingInboxSummary ? api.pendingInboxSummary() : { total: 0 }
+      const label = summary.total > 0 ? ('用户待阅 ' + summary.total + ' 条待处理') : '有待处理的信息'
+      return h('span', { title: label, 'aria-label': label, role: 'status', style: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', minWidth: 16, height: 16, lineHeight: '16px', padding: '0 4px', borderRadius: 999, background: 'var(--dsw-alias-state-error-primary)', color: '#fff', fontSize: 10, fontWeight: 700, marginLeft: 4, boxSizing: 'border-box', verticalAlign: 'middle' } }, summary.total > 0 ? String(summary.total > 99 ? '99+' : summary.total) : '!')
     }
 
     return {

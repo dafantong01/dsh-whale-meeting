@@ -37,6 +37,7 @@ try {
   check(annA.includes('- 默认规范（所有大会自带）：'), 'Agenda includes default norms block')
   check(annA.includes('1. 涉及需要直接操作其他会话或宿主') && annA.includes('2. 同一时间最多只允许一个会话使用 computer use。') && annA.includes('3. 若自己同工作区有多名成员参会'), 'Agenda includes default rules 1-3')
   check(annA.includes('4. 各主会话之间平等对话，不分等级。'), 'Agenda includes rule 4: equality among main sessions')
+  check(annA.includes('5. 需要用户回答、确认或授权时，优先使用 ask_user_question 工具') && annA.includes('conference_send 的 to:"user"'), 'Agenda includes rule 5: ask_user_question and conference_send to user')
   check(annA.includes(s1) && annA.includes('主持人'), 'Agenda includes stage id and host label')
 
   // 4. Private send/wait between members.
@@ -58,6 +59,14 @@ try {
   let comp1 = await h.callTool('conference_complete', 's-A', { stageId: s1, result: 'completed', summary: '阶段一完成：已讲清流程。' })
   check(comp1.ok === true && comp1.json?.ok === true && comp1.json?.stageState === 'COMPLETED' && comp1.json?.meetingState === 'ACTIVE', 'host completes stage 1; meeting stays ACTIVE')
   check(Array.isArray(comp1.json?.startedStages) && comp1.json.startedStages.includes(s2), 'completing stage 1 automatically starts stage 2')
+  check(h.box['s-A'].steers.some((t) => t.includes('【鲸鱼娘大会·阶段收尾】') && t.includes('阶段一完成：已讲清流程。')) && h.box['s-B'].steers.some((t) => t.includes('【鲸鱼娘大会·阶段收尾】') && t.includes('阶段一完成：已讲清流程。')), 'all stage 1 members (host and member B) receive the stage-closing minutes via soft steer')
+  check(h.box['s-B'].steers.some((t) => t.includes('【鲸鱼娘大会·阶段收尾】') && t.includes('下游阶段即将开启') && t.includes('阶段二：收尾')), 'stage-closing notice tells members which downstream stage is about to start')
+  {
+    const seq = h.box['s-B'].steers
+    const close1Idx = seq.findIndex((t) => t.includes('【鲸鱼娘大会·阶段收尾】') && t.includes('阶段一完成：已讲清流程。'))
+    const agenda2Idx = seq.findIndex((t) => t.includes('【鲸鱼娘大会 · 阶段开始】') && t.includes(s2))
+    check(close1Idx >= 0 && agenda2Idx >= 0 && close1Idx < agenda2Idx, 'overlapping member B receives stage 1 closing notice before stage 2 Agenda (no start-before-end inversion)')
+  }
   let status = await h.callTool('conference_status', 's-A')
   check(status.ok === true && status.json?.state === 'ACTIVE', 'conference_status shows ACTIVE meeting')
   const ann2 = h.box['s-B'].msgs.find((t) => t.includes('【鲸鱼娘大会 · 阶段开始】')) || ''
@@ -73,6 +82,8 @@ try {
   check(closingNote.ok === true && closingNote.json?.ok === true, 'host B can send a closing message to A (left unread before close)')
   let comp2 = await h.callTool('conference_complete', 's-B', { stageId: s2, result: 'completed', summary: '阶段二完成：已讲清发版流程。' })
   check(comp2.ok === true && comp2.json?.ok === true && comp2.json?.stageState === 'COMPLETED' && comp2.json?.meetingState === 'CLOSED', 'host B completes stage 2 -> meeting CLOSED')
+  check(h.box['s-A'].steers.some((t) => t.includes('【鲸鱼娘大会·阶段收尾】') && t.includes('阶段二完成：已讲清发版流程。') && t.includes('大会已全部结束')) && h.box['s-B'].steers.some((t) => t.includes('【鲸鱼娘大会·阶段收尾】') && t.includes('阶段二完成：已讲清发版流程。') && t.includes('大会已全部结束')), 'final stage closing notice informs all its members that the meeting closed and minutes are ready')
+  check(h.box['s-A'].followups.filter((t) => t.includes('【鲸鱼娘大会·阶段收尾】')).length === 0 && h.box['s-B'].followups.filter((t) => t.includes('【鲸鱼娘大会·阶段收尾】')).length === 0, 'stage-closing notices use steer queue, never followup user queue')
 
   // 7. Settlement files: minutes includes both stage summaries + default norms (rule 4 exactly once); meta CLOSED.
   const dir = join(h.dir, 'meetings', mid)
@@ -83,6 +94,7 @@ try {
   check(minutes.includes('- 阶段目标：讲清流程') && minutes.includes('- 阶段目标：教会发版'), 'minutes lists each stage goal only in its own field')
   check(minutes.includes('阶段一完成：已讲清流程。') && minutes.includes('阶段二完成：已讲清发版流程。'), 'minutes includes both stage summaries')
   check(minutes.includes('- 默认规范（所有大会自带）：') && minutes.includes('4. 各主会话之间平等对话，不分等级。'), 'minutes includes default norms with equality rule')
+  check(minutes.includes('5. 需要用户回答、确认或授权时，优先使用 ask_user_question 工具'), 'minutes includes rule 5: user communication tools')
   check((minutes.match(/各主会话之间平等对话，不分等级。/g) || []).length === 1, 'equality rule appears exactly once in minutes')
   const meta = JSON.parse(readFileSync(join(dir, 'meta.json'), 'utf8'))
   check(meta.state === 'CLOSED' && meta.stages.every((s) => s.state === 'COMPLETED' && s.result === 'completed'), 'meta.json records CLOSED and both stages COMPLETED')

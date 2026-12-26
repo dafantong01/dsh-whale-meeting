@@ -16,14 +16,15 @@ export async function createInstance({ dataDir = null, sessionIds = ['s-A', 's-B
   const routes = new Map()
   const tools = new Map()
   const cleanups = []
+  const eventHandlers = new Map()
   const box = {}
   for (const sid of sessionIds) {
-    const cell = { msgs: [] }
+    const cell = { msgs: [], steers: [], followups: [] }
     cell.agent = {
       session: { id: sid, header: { id: sid } },
       ctx: { preset: 'standard' },
-      steer(m) { cell.msgs.push(contentText(m)) },
-      followup(m) { cell.msgs.push(contentText(m)) },
+      steer(m) { const t = contentText(m); cell.steers.push(t); cell.msgs.push(t) },
+      followup(m) { const t = contentText(m); cell.followups.push(t); cell.msgs.push(t) },
     }
     box[sid] = cell
   }
@@ -40,7 +41,7 @@ export async function createInstance({ dataDir = null, sessionIds = ['s-A', 's-B
       if (n === 'sessionTitle') return { get: (s) => ({ title: s.id }) }
       return undefined
     },
-    on() { return () => {} },
+    on(event, fn) { const arr = eventHandlers.get(event) || []; arr.push(fn); eventHandlers.set(event, arr); return () => { const a = eventHandlers.get(event) || []; const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1) } },
     effect(fn) { const c = fn(); if (typeof c === 'function') cleanups.push(c) },
   }
   applyPlugin(ctx)
@@ -68,7 +69,8 @@ export async function createInstance({ dataDir = null, sessionIds = ['s-A', 's-B
     cleanups.length = 0
   }
   function removeData() { try { rmSync(dir, { recursive: true, force: true }) } catch {} }
-  return { dir, routes, tools, box, dev, raw, callTool, dispose, removeData, sessionIds }
+  function emit(event, ...args) { for (const fn of [...(eventHandlers.get(event) || [])]) { try { fn(...args) } catch {} } }
+  return { dir, routes, tools, box, dev, raw, callTool, dispose, removeData, emit, sessionIds }
 }
 
 function contentText(m) {
