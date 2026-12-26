@@ -6,7 +6,7 @@ import { join } from 'node:path'
 
 let applyPlugin = null
 
-export async function createInstance({ dataDir = null, sessionIds = ['s-A', 's-B', 's-C'] } = {}) {
+export async function createInstance({ dataDir = null, sessionIds = ['s-A', 's-B', 's-C'], presets = {}, states = {} } = {}) {
   const dir = dataDir || mkdtempSync(join(tmpdir(), 'wm-test-'))
   process.env.WHALEMEETING_DATA_DIR = dir
   if (!applyPlugin) {
@@ -21,23 +21,25 @@ export async function createInstance({ dataDir = null, sessionIds = ['s-A', 's-B
   for (const sid of sessionIds) {
     const cell = { msgs: [], steers: [], followups: [] }
     cell.agent = {
-      session: { id: sid, header: { id: sid } },
-      ctx: { preset: 'standard' },
+      session: { id: sid, header: { id: sid, agentPreset: presets[sid] || 'standard' } },
+      ctx: { preset: presets[sid] || 'standard' },
       steer(m) { const t = contentText(m); cell.steers.push(t); cell.msgs.push(t) },
       followup(m) { const t = contentText(m); cell.followups.push(t); cell.msgs.push(t) },
     }
     box[sid] = cell
   }
+  const stateOf = (sid) => ({ running: false, pendingInput: [], ...(states[sid] || {}) })
+  for (const sid of sessionIds) if (!states[sid]) states[sid] = {}
   const ctx = {
     tools: { register(d) { tools.set(d.name, d); return () => { tools.delete(d.name) } } },
     agents: { get: (sid) => box[sid]?.agent },
     sessionController: {
-      async list() { return { items: sessionIds.map((sid) => ({ sessionId: sid, running: false, blank: false, agentPreset: 'standard', projections: { values: { title: sid } } })) } },
-      async state({ sessionId }) { return { running: false, pendingInput: [] } },
+      async list() { return { items: sessionIds.map((sid) => ({ sessionId: sid, running: !!stateOf(sid).running, blank: false, agentPreset: presets[sid] || 'standard', projections: { values: { title: sid } } })) } },
+      async state({ sessionId }) { const s = stateOf(sessionId); return { running: !!s.running, pendingInput: Array.isArray(s.pendingInput) ? s.pendingInput.slice() : [] } },
     },
     webServer: { register(d) { routes.set(d.path, d); return () => { routes.delete(d.path) } } },
     get(n) {
-      if (n === 'agentPresets') return { presetForSession: () => 'standard' }
+      if (n === 'agentPresets') return { presetForSession: (session) => presets[session?.id] || 'standard' }
       if (n === 'sessionTitle') return { get: (s) => ({ title: s.id }) }
       return undefined
     },
@@ -70,7 +72,7 @@ export async function createInstance({ dataDir = null, sessionIds = ['s-A', 's-B
   }
   function removeData() { try { rmSync(dir, { recursive: true, force: true }) } catch {} }
   function emit(event, ...args) { for (const fn of [...(eventHandlers.get(event) || [])]) { try { fn(...args) } catch {} } }
-  return { dir, routes, tools, box, dev, raw, callTool, dispose, removeData, emit, sessionIds }
+  return { dir, routes, tools, box, dev, raw, callTool, dispose, removeData, emit, sessionIds, states }
 }
 
 function contentText(m) {

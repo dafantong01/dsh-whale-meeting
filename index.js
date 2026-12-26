@@ -11,7 +11,7 @@ export const name = 'whalemeeting'
 export const inject = ['tools', 'agents', 'webServer', 'sessionController']
 
 const HERE = dirname(fileURLToPath(import.meta.url))
-const PLUGIN_VERSION = '0.1.1'
+const PLUGIN_VERSION = '0.1.2'
 const DATA_ROOT = process.env.WHALEMEETING_DATA_DIR || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'whalemeeting-data')
 const DEV_TOKEN = randomBytes(18).toString('hex')
 const MAX_MESSAGES_PER_WAIT = 5
@@ -355,9 +355,18 @@ export function apply(ctx) {
       const item = q.shift()
       if (!q.length) S.softSteerQueue.delete(sid)
       try { if (item.payload?.stillValid && !item.payload.stillValid()) continue } catch { continue }
+      let text = item.text
+      let payload = item.payload
+      if (payload && typeof payload.refresh === 'function') {
+        let fresh = null
+        try { fresh = payload.refresh() } catch { fresh = null }
+        if (!fresh) continue // stale reminder (already read / no longer relevant): drop without steering
+        text = fresh.text
+        payload = { ...payload, ...fresh }
+      }
       try {
-        a.steer(msgText(item.text))
-        try { item.payload?.onSuccess?.() } catch { /* ignore */ }
+        a.steer(msgText(text))
+        try { payload?.onSuccess?.() } catch { /* ignore */ }
         return true
       } catch (err) {
         q.unshift(item); S.softSteerQueue.set(sid, q)
@@ -425,59 +434,131 @@ export function apply(ctx) {
       }
     } catch { /* notification failures must never break stage closing */ }
   }
+  function clipDigestText(value, max = 800) {
+    const s = String(value ?? '').replace(/\r\n/g, '\n').trim()
+    const chars = [...s]
+    return chars.length > max ? chars.slice(0, max - 1).join('') + '…' : s
+  }
+  function isProxyActiveMember(m, sid) {
+    try { return !!(m && Array.isArray(m.stages) && m.stages.some((st) => st.state === 'ACTIVE' && memberOfStage(st, sid)?.proxy)) } catch { return false }
+  }
+  // Mark a public message as already handled for a direct recipient (or its sender): it was delivered directly,
+  // so it must not reappear as "new" in unread or trigger a public-pool reminder.
+  function markPublicHandled(m, stageId, sid, message) {
+    if (!m || !message || !sid || sid === 'user') return
+    if (!m.last_seen_public_message_id) m.last_seen_public_message_id = {}
+    if (!m.publicReminderPos) m.publicReminderPos = {}
+    const key = `${sid}|${stageId}`
+    const all = m.publicPool.filter((x) => x.stageId === stageId)
+    const msgIdx = all.findIndex((x) => x.id === message.id)
+    if (msgIdx >= 0) {
+      const seenId = m.last_seen_public_message_id[key] || ''
+      const seenIdx = seenId ? all.findIndex((x) => x.id === seenId) : -1
+      if (msgIdx > seenIdx) m.last_seen_public_message_id[key] = message.id
+    }
+    const globalIdx = m.publicPool.findIndex((x) => x.id === message.id)
+    if (globalIdx >= 0) m.publicReminderPos[key] = Math.max(Number(m.publicReminderPos[key]) || 0, globalIdx + 1)
+  }
+  // Build a public-pool plan for one session from the SAME unread cursor used by conference_public.
+  // Standard members get a body-less count nudge; proxy (special-mode, no toolless read) members get a digest with message bodies.
+  function buildPublicReminderPlan(m, sid) {
+    if (!m || m.state !== 'ACTIVE' || !m.enable_public_pool || !Array.isArray(m.publicPool) || m.publicPool.length === 0) return null
+    if (!m.publicReminderPos) m.publicReminderPos = {}
+    if (!m.last_seen_public_message_id) m.last_seen_public_message_id = {}
+    const coveredLength = m.publicPool.length
+    const sidStages = m.stages.filter((st) => st.state === 'ACTIVE' && memberOfStage(st, sid))
+    if (sidStages.length === 0) return null
+    const pendingStages = []
+    let total = 0
+    for (const st of sidStages) {
+      const key = `${sid}|${st.id}`
+      const seenId = m.last_seen_public_message_id[key] || ''
+      const seenGlobalIdx = seenId ? m.publicPool.findIndex((x) => x.id === seenId) : -1
+      const pos = Number.isInteger(m.publicReminderPos[key]) ? m.publicReminderPos[key] : 0
+      const start = Math.max(pos, seenGlobalIdx + 1)
+      const fresh = m.publicPool.slice(start).filter((x) => x.stageId === st.id)
+      if (fresh.length > 0) {
+        pendingStages.push({ st, key, count: fresh.length, fresh })
+        total += fresh.length
+      } else {
+        m.publicReminderPos[key] = coveredLength
+      }
+    }
+    if (total === 0) return null
+    const proxyMember = sidStages.some((st) => memberOfStage(st, sid)?.proxy)
+    const first = pendingStages[0]
+    let text
+    if (proxyMember) {
+      const chunks = []
+      for (const x of pendingStages) {
+        const stName = x.st.name || x.st.goal || x.st.id
+        chunks.push(`【阶段「${stName}」公开池新增 ${x.count} 条】`)
+        for (const msg of x.fresh.slice(-20)) {
+          const fromName = msg.from?.displayName || msg.from?.sessionId || '未知'
+          chunks.push(`— ${fromName}：${clipDigestText(msg.body)}`)
+        }
+        if (x.fresh.length > 20) chunks.push(`（更早的 ${x.fresh.length - 20} 条未列出）`)
+      }
+      text = `【鲸鱼娘大会·公开池摘要】你的模式（特殊模式）无法主动读取公开池，以下是新增公开消息：\n${chunks.join('\n')}\n——如需回复，请按阶段公告的 whalemeeting-proxy-v1 格式写进回复正文；本摘要已包含正文，无需调用会议工具。`
+    } else {
+      const stagesTxt = pendingStages.map((x) => `${x.st.goal || x.st.name || x.st.id}（${x.count} 条）`).join('、')
+      text = `【鲸鱼娘大会】公开池有 ${total} 条新消息（阶段：${stagesTxt}）。是否查看由你决定；可调用 conference_public 查看（stageId=${first.st.id}${pendingStages.length > 1 ? '；其他阶段分别传对应 stageId' : ''}）。此提示不附带正文。`
+    }
+    return {
+      text, total, pendingStages, first, coveredLength,
+      onSuccess: () => {
+        const mm = S.meetings.get(m.id)
+        if (!mm || mm.state !== 'ACTIVE') return
+        if (proxyMember) {
+          // The digest itself contains the message bodies; treat those messages as read/seen for this proxy member.
+          if (!mm.last_seen_public_message_id) mm.last_seen_public_message_id = {}
+          for (const x of pendingStages) {
+            const newest = x.fresh[x.fresh.length - 1]
+            if (!newest) continue
+            const allStage = mm.publicPool.filter((it) => it.stageId === x.st.id)
+            const curSeen = mm.last_seen_public_message_id[x.key] || ''
+            const curIdx = curSeen ? allStage.findIndex((it) => it.id === curSeen) : -1
+            const newIdx = allStage.findIndex((it) => it.id === newest.id)
+            if (newIdx > curIdx) mm.last_seen_public_message_id[x.key] = newest.id
+          }
+        }
+        for (const x of pendingStages) mm.publicReminderPos[x.key] = Math.max(Number(mm.publicReminderPos[x.key]) || 0, coveredLength)
+        log(mm, { type: proxyMember ? 'public-digest' : 'public-reminder', to: sid, count: total, stageId: first.st.id, stageIds: pendingStages.map((x) => x.st.id) })
+        saveState(mm)
+      },
+    }
+  }
   async function publicReminderTick(meetingId) {
     const m = S.meetings.get(meetingId)
-    if (!m || m.state !== 'ACTIVE' || !m.enable_public_pool || !m.enable_public_pool_reminder) return
+    if (!m || m.state !== 'ACTIVE' || !m.enable_public_pool) return
     if (!Array.isArray(m.publicPool) || m.publicPool.length === 0) return
-    if (!m.publicReminderPos) m.publicReminderPos = {}
     const activeStages = m.stages.filter((s) => s.state === 'ACTIVE')
     const memberIds = new Set()
     for (const st of activeStages) for (const mem of st.members) memberIds.add(mem.sessionId)
-    const coveredLength = m.publicPool.length
-    let changed = false
     for (const sid of memberIds) {
-      const sidStages = activeStages.filter((st) => memberOfStage(st, sid))
-      const pendingStages = []
-      let total = 0
-      for (const st of sidStages) {
-        const key = `${sid}|${st.id}`
-        const pos = Number.isInteger(m.publicReminderPos[key]) ? m.publicReminderPos[key] : 0
-        const start = Math.min(Math.max(pos, 0), coveredLength)
-        const fresh = m.publicPool.slice(start, coveredLength).filter((x) => x.stageId === st.id)
-        if (fresh.length > 0) {
-          pendingStages.push({ st, key, count: fresh.length })
-          total += fresh.length
-        } else {
-          m.publicReminderPos[key] = coveredLength
-        }
-      }
-      if (total === 0) continue
-      const stagesTxt = pendingStages.map((x) => `${x.st.goal || x.st.name || x.st.id}（${x.count} 条）`).join('、')
-      const first = pendingStages[0]
-      const text = `【鲸鱼娘大会】公开池有 ${total} 条新消息（阶段：${stagesTxt}）。是否查看由你决定；可调用 conference_public 查看（stageId=${first.st.id}${pendingStages.length > 1 ? '；其他阶段分别传对应 stageId' : ''}）。此提示不附带正文。`
+      const proxyMember = isProxyActiveMember(m, sid)
+      if (!m.enable_public_pool_reminder && !proxyMember) continue
       const softKey = `public:${meetingId}`
       if (hasQueuedSoftSteer(sid, softKey)) continue
-      const queued = enqueueSoftSteer(sid, softKey, text, {
+      const plan = buildPublicReminderPlan(m, sid)
+      if (!plan) continue
+      const gate = () => {
+        const mm = S.meetings.get(meetingId)
+        if (!mm || mm.state !== 'ACTIVE' || !mm.enable_public_pool) return false
+        return !!(mm.enable_public_pool_reminder || isProxyActiveMember(mm, sid))
+      }
+      const queued = enqueueSoftSteer(sid, softKey, plan.text, {
         meetingId,
-        stillValid: () => {
-          const mm = S.meetings.get(meetingId)
-          return !!(mm && mm.state === 'ACTIVE' && mm.enable_public_pool && mm.enable_public_pool_reminder)
-        },
-        onSuccess: () => {
-          const mm = S.meetings.get(meetingId)
-          if (!mm || mm.state !== 'ACTIVE') return
-          for (const x of pendingStages) mm.publicReminderPos[x.key] = coveredLength
-          log(mm, { type: 'public-reminder', to: sid, count: total, stageId: first.st.id, stageIds: pendingStages.map((x) => x.st.id) })
-          saveState(mm)
-        },
+        stillValid: gate,
+        refresh: () => { const mm = S.meetings.get(meetingId); if (!mm || !gate()) return null; return buildPublicReminderPlan(mm, sid) },
+        onSuccess: plan.onSuccess,
       })
       if (!queued) continue
-      changed = true
-      if (!S.busy.has(sid)) {
+      if (!(await syncSessionBusy(sid))) {
         try { await drainSoftSteer(sid) } catch { /* keep queued; turn-stopping or next tick retries */ }
       }
     }
-    if (changed) saveState(m)
+    saveState(m)
   }
   function startReminder(m) {
     stopReminder(m)
@@ -530,7 +611,20 @@ export function apply(ctx) {
       }
       // Idle reminder is independent of the time limit: it only cares whether the host has been inactive.
       {
-        const lastAct = st.hostLastActivityAt || st.startedAt
+        let lastAct = st.hostLastActivityAt || st.startedAt
+        // Accuracy: a host inside a long-running turn (or waiting for user approval/input) is NOT idle,
+        // even if it has not called a meeting tool for HOST_IDLE_MS. Real host state wins over meeting-tool activity.
+        if (st.hostSessionId && st.state === 'ACTIVE') {
+          const hs = await getHostSessionState(st.hostSessionId)
+          const hp = Array.isArray(hs?.pendingInput) ? hs.pendingInput : []
+          const hostActive = hs ? (hs.running === true || hp.length > 0) : S.busy.has(st.hostSessionId)
+          if (hostActive) {
+            st.hostLastActivityAt = now
+            lastAct = now
+            if (rs.idleRemindedAt) rs.idleRemindedAt = 0
+            changed = true
+          }
+        }
         if (now - lastAct >= HOST_IDLE_MS && (!rs.idleRemindedAt || rs.idleRemindedAt < lastAct)) {
           const mins = Math.max(1, Math.round(HOST_IDLE_MS / 60000))
           const text = `【鲸鱼娘大会·主持人提醒】阶段「${stageName}」的主持人已超过 ${mins} 分钟没有实际活动。请活跃起来：查看阶段当前状态、各成员的状态，以及近期几轮的公开池动态，了解情况后继续推进。`
@@ -556,6 +650,62 @@ export function apply(ctx) {
     const timer = setInterval(() => { void timeReminderTick(m.id).catch(() => {}) }, TIME_TICK_MS)
     if (timer && typeof timer.unref === 'function') timer.unref()
     S.timeTimers.set(m.id, timer)
+  }
+  async function getHostSessionState(sid) {
+    try {
+      const sc = ctx.sessionController || (typeof ctx.get === 'function' ? ctx.get('sessionController') : undefined)
+      if (!sc || typeof sc.state !== 'function') return null
+      const st = await sc.state({ sessionId: sid }, typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(1200) : undefined)
+      return st && typeof st === 'object' ? st : null
+    } catch { return null }
+  }
+  // Best-effort real state refresh: a session is considered busy if its host state says running or it is waiting
+  // for approval/user input (it cannot process a normal next-turn delivery right now). Falls back to event-tracked S.busy.
+  async function syncSessionBusy(sid) {
+    const st = await getHostSessionState(sid)
+    if (!st) return S.busy.has(sid)
+    const pending = Array.isArray(st.pendingInput) ? st.pendingInput : []
+    if (pending.length > 0 || st.running === true) S.busy.add(sid)
+    else if (st.running === false) S.busy.delete(sid)
+    return S.busy.has(sid)
+  }
+  // Stricter: for interjection the target must actually be running a turn (not merely waiting for user/approval).
+  async function isActuallyRunningTurn(sid) {
+    const st = await getHostSessionState(sid)
+    if (st) {
+      const pending = Array.isArray(st.pendingInput) ? st.pendingInput : []
+      if (pending.length > 0) return false
+      if (typeof st.running === 'boolean') return st.running
+    }
+    return S.busy.has(sid)
+  }
+  function proxyInboundText(m, stage, message) {
+    const fromName = message.from?.displayName || message.from?.sessionId || '未知'
+    const vis = message.visibility === 'public' ? '公开（同时写入公开池，所有阶段成员可见）' : '私密（仅直接收件人）'
+    return [
+      '【鲸鱼娘大会·会议消息】',
+      `阶段：${stage.name || stage.goal || stage.id}（${stage.id}）`,
+      `来自：${fromName}`,
+      `可见性：${vis}`,
+      '正文：',
+      message.body,
+      '',
+      '（你是特殊模式成员，本条已直接送达，不需要调用 conference_wait；回复请按本阶段公告的格式，在回复正文里写一个 whalemeeting-proxy-v1 代码块，v/meetingId/stageId/senderId/nonce 保持公告值。）',
+    ].join('\n')
+  }
+  async function deliverProxyInbound(m, stage, message, toSid) {
+    try {
+      const a = await ensureAgent(toSid)
+      a.followup(msgText(proxyInboundText(m, stage, message)))
+      if (!message.tracks) message.tracks = {}
+      if (!message.tracks[toSid]) message.tracks[toSid] = {}
+      if (!message.tracks[toSid].deliveredAt) message.tracks[toSid].deliveredAt = Date.now()
+      log(m, { type: 'proxy-inbound', to: toSid, stageId: stage.id, messageId: message.id, visibility: message.visibility })
+      return true
+    } catch (e) {
+      log(m, { type: 'proxy-inbound-error', to: toSid, stageId: stage.id, messageId: message.id, error: String(e?.message || e) })
+      return false
+    }
   }
   function noteHostActivity(sid) {
     try {
@@ -970,7 +1120,9 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
       if (invalid.length > 0) throw new Error(`阶段 ${stageId} 中没有成员 ${invalid.join('、')}`)
     }
     const uniq = [...new Set(pick)]
-    const visibility = visibilityRaw === undefined ? 'private' : visibilityRaw
+    // Default discussion channel: when the public pool is enabled, "to: all" without explicit visibility is public.
+    const defaultVisibility = (visibilityRaw === undefined && uniq[0] === 'all' && m.enable_public_pool) ? 'public' : 'private'
+    const visibility = visibilityRaw === undefined ? defaultVisibility : visibilityRaw
     if (visibility !== 'private' && visibility !== 'public') throw new Error("visibility 只能填 'private' 或 'public'。")
     if (visibility === 'public' && !m.enable_public_pool) throw new Error('本会未启用公开池（enable_public_pool=false），不允许发送 public 消息；请改用 private 并明确指定接收方。')
     const body = String(bodyRaw ?? '')
@@ -1003,7 +1155,13 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
     m.messages[message.id] = message
     markRespondedByActivity(m, stage, fromId)
     log(m, { type: 'message', message })
-    if (visibility === 'public') m.publicPool.push(message)
+    if (visibility === 'public') {
+      // Public messages are shared in the public pool AND delivered directly to every direct recipient.
+      // Direct recipients (and the sender) are marked as already handled so they never get a duplicate unread/reminder.
+      m.publicPool.push(message)
+      markPublicHandled(m, stageId, fromId, message)
+      for (const rcpt of recipients) markPublicHandled(m, stageId, rcpt.sessionId, message)
+    }
     if (targetKind === 'user') {
       if (!message.tracks) message.tracks = {}
       if (!message.tracks.user) message.tracks.user = { deliveredAt: Date.now() }
@@ -1012,12 +1170,17 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
       saveState(m)
       return { message, stageId, recipients, visibility, targetKind, doorbell: null }
     }
-    for (const rcpt of recipients) {
+    const proxyIds = new Set(recipients.filter((rcpt) => memberOfStage(stage, rcpt.sessionId)?.proxy).map((rcpt) => rcpt.sessionId))
+    const standardRecipients = recipients.filter((rcpt) => !proxyIds.has(rcpt.sessionId))
+    for (const rcpt of standardRecipients) {
       if (!Array.isArray(m.inbox[rcpt.sessionId])) m.inbox[rcpt.sessionId] = []
       m.inbox[rcpt.sessionId].push(message)
     }
-    const doorbell = {}
     for (const rcpt of recipients) {
+      if (proxyIds.has(rcpt.sessionId)) await deliverProxyInbound(m, stage, message, rcpt.sessionId)
+    }
+    const doorbell = {}
+    for (const rcpt of standardRecipients) {
       const to = rcpt.sessionId
       const stillUnread = (m.inbox[to] || []).some((x) => x.id === message.id)
       if (!stillUnread) {
@@ -1031,7 +1194,7 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
         log(m, { type: 'doorbell-deferred', to, messageId: message.id, reason: 'meeting-paused' })
         continue
       }
-      if (S.busy.has(to)) {
+      if (await syncSessionBusy(to)) {
         S.armed.add(to); doorbell[to] = 'armed'
         log(m, { type: 'doorbell-armed', to, messageId: message.id })
         continue
@@ -1040,6 +1203,10 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
       doorbell[to] = r.ok ? (r.skipped ? 'skipped-already-read' : 'ok') : ('error: ' + (r.error || r.state || ''))
     }
     saveState(m)
+    if (visibility === 'public' && m.enable_public_pool) {
+      // Non-direct standard viewers may get a soft count reminder (if enabled); proxy viewers always get a body digest.
+      try { void publicReminderTick(m.id).catch(() => {}) } catch { /* ignore */ }
+    }
     return { message, stageId, recipients, visibility, targetKind, doorbell }
   }
   // Doorbell is only cleared after the followup was actually accepted by the host. If the target is busy,
@@ -1062,7 +1229,7 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
         log(mm, { type: 'doorbell-skip', to: sid, reason: extra.reason || 'already-read' })
         return { ok: true, skipped: true }
       }
-      if (S.busy.has(sid)) {
+      if (await syncSessionBusy(sid)) {
         S.armed.add(sid)
         return { ok: false, state: 'busy' }
       }
@@ -1079,7 +1246,7 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
   }
   async function replayArmedDoorbells() {
     for (const sid of [...S.armed]) {
-      if (S.busy.has(sid)) continue
+      if (await syncSessionBusy(sid)) continue
       const m = meetingOf(sid)
       if (!m) { S.armed.delete(sid); continue }
       if (m.state !== 'ACTIVE') continue
@@ -1141,7 +1308,7 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
       const remain = Math.ceil((INTERJECT_TIMEOUT_MS - elapsed) / 1000)
       throw interjectError('INTERJECT_NOT_TIMED_OUT', `对方已取走你的消息但还没超时（还差 ${remain} 秒，超时阈值 ${Math.round(INTERJECT_TIMEOUT_MS / 1000)} 秒）。`)
     }
-    if (!S.busy.has(toId)) throw interjectError('INTERJECT_NOT_RUNNING', '对方当前没有在运行中的轮次；请直接发普通消息。')
+    if (!(await isActuallyRunningTurn(toId))) throw interjectError('INTERJECT_NOT_RUNNING', '对方当前没有在运行中的轮次；请直接发普通消息，稍后对方运行中时再催办。')
     if (!m.interjectState) m.interjectState = {}
     const pairKey = `${fromId}>${toId}`
     const st = m.interjectState[pairKey] || (m.interjectState[pairKey] = { lastSuccessAt: 0, failedAttempts: 0, groupKey: '' })
@@ -1183,13 +1350,14 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
       '【特殊模式会话 · 无工具回传说明】',
       `- 你属于特殊模式会话（${mem.mode || 'special'}）：如果会议工具（conference_send 等）可用，就用工具；如果工具不可用，就按下面的格式把要发送的消息写进回复正文，并结束当前轮。`,
       '- 插件会在轮次结束后扫描并采集你这一轮里每一条完整的这种格式的消息，按你写好的信息发给对应接收方；一轮可以写多条（每条一个完整的格式区块）。正文里没有这个格式的内容，插件不会读、也不会代发。',
+      '- 收消息：你不需要调用 conference_wait；别人发给你的私密/公开消息会以「【鲸鱼娘大会·会议消息】」直接注入到你的窗口（优先给你这一份）。公开池里新增的公开消息若你没有直接被点名，也会以「【鲸鱼娘大会·公开池摘要】」把新增正文直接推给你。收到后按需继续处理，回复仍用下面的格式区块。',
       '- 格式：唯一标记的代码块，开头一行是 ```whalemeeting-proxy-v1，紧接一行 JSON 对象，再以 ``` 收尾。模板如下（把 to、body 改成你要的内容；v、meetingId、stageId、senderId、nonce 必须保持本公告给的值）：',
       '```whalemeeting-proxy-v1', example, '```',
-      "- 字段：v 固定为 1；meetingId / stageId / senderId / nonce 必须与本公告一致；to 可填单个 sessionId、sessionId 数组、\"all\"（本阶段除你自己和 user 外全部会话）或 \"user\"（主用户）；填 all 或 user 时不能再带其他值，两者也互斥；显式 sessionId 必须是本阶段成员。visibility 可选 \"private\"（默认）或 \"public\"（仅当大会开启公开池时可用；同时写入本阶段公开池）。body 是消息正文。可选 threadId（字符串，最多 200 字符）：给消息打线程标签，公开池 mode=thread 可按它读取。可选 interject（布尔，默认 false）：填 true 表示插话催办——此时 to 只能是单个明确的本阶段 sessionId（不能是数组、all 或 user），要求你之前发给对方的消息已被取走且超过 180 秒未回应、对方当前正在运行一个 turn、且你→对方不在 60 秒冷却内；成功时插件直接把「来自你的插话」和上述 body 内容送进对方当前轮次（对方不需要再 conference_wait）；失败时插件回给你一条小回执说明原因，插话失败不记冷却、最多可再重试 2 次。",
+      "- 字段：v 固定为 1；meetingId / stageId / senderId / nonce 必须与本公告一致；to 可填单个 sessionId、sessionId 数组、\"all\"（本阶段除你自己和 user 外全部会话）或 \"user\"（主用户）；填 all 或 user 时不能再带其他值，两者也互斥；显式 sessionId 必须是本阶段成员。visibility 可选 \"private\" 或 \"public\"；不填时若 to=\"all\" 且大会开启公开池则默认 public（公开池共享，同时直接注入给直接收件人），否则默认 private；public 仅当大会开启公开池时可用。body 是消息正文。可选 threadId（字符串，最多 200 字符）：给消息打线程标签，公开池 mode=thread 可按它读取。可选 interject（布尔，默认 false）：填 true 表示插话催办——此时 to 只能是单个明确的本阶段 sessionId（不能是数组、all 或 user），要求你之前发给对方的消息已被取走且超过 180 秒未回应、对方当前正在运行一个 turn、且你→对方不在 60 秒冷却内；成功时插件直接把「来自你的插话」和上述 body 内容送进对方当前轮次（对方不需要再 conference_wait）；失败时插件回给你一条小回执说明原因，插话失败不记冷却、最多可再重试 2 次。",
       ...(mem.sessionId === stage.hostSessionId ? [
         '- 你是本阶段主持人：如果 conference_complete 工具不可用，也可以用同样的 whalemeeting-proxy-v1 代码块写一条“阶段收尾区块”（把 to、body 换成 complete:true、result、summary）：',
         '```whalemeeting-proxy-v1', JSON.stringify({ v: 1, meetingId: m.id, stageId: stage.id, senderId: mem.sessionId, nonce: stage.nonce || '', complete: true, result: 'completed', summary: '这里写阶段纪要正文（必填，非空）…', partialReason: '仅 result=partial 时必填' }), '```',
-        '- 收尾区块：complete 必须为 true；result 默认 completed，可选 partial/abandoned/failed/blocked；summary 必填非空；result=partial 时 partialReason 必填。效果与 conference_complete 相同：completed/partial 自动推进下游或自动收尾大会；异常结果让阶段 STOPPED、大会自动暂停等待用户处理。只有本阶段主持人可提交。',
+        '- 收尾区块：complete 必须为 true；result 默认 completed，可选 partial/abandoned/failed/blocked；summary 必填非空；result=partial 时 partialReason 必填（目标没全达成但有可交接部分成果选 partial，写清还差什么、为什么、下游需注意什么；completed 仅用于目标全部达成并已验证；有缺口别写 completed，有部分成果别直接判 abandoned/failed）。效果与 conference_complete 相同：completed/partial 自动推进下游或自动收尾大会；异常结果让阶段 STOPPED、大会自动暂停等待用户处理。只有本阶段主持人可提交。',
       ] : []),
       '- 格式错、字段错不会发送，插件会给你回一条小回执说明哪里不对。',
     ].join('\n')
@@ -1366,7 +1534,7 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
         : ['- 会议工具：conference_send 发消息（本会未开启公开池：只能用 private 并明确指定接收方，不允许 public）/ conference_wait 收消息 / conference_status 看状态；conference_public 不可用。']),
       '- 用户沟通：需要用户回答、确认或授权时，优先使用 ask_user_question 工具；需要给用户留言或提交待阅（不要求马上回答）时，用 conference_send 的 to:"user"（进入用户待阅，会在鲸鱼娘大会面板顶部醒目提示，用户可答复或已知悉）。不要只在普通回复正文里向用户提问或等待用户切屏。',
       ...(stage.hostSessionId
-        ? ['- 主持人收尾：当本阶段目标已达成或需要结束时，由本阶段主持人调用 conference_complete 提交阶段结果与阶段纪要（result 默认 completed，可选 partial/abandoned/failed/blocked；summary 必填且非空，partial 还必须填 partialReason）。completed/partial 会把阶段标为 COMPLETED，并自动开启下游阶段或自动完成大会收尾；abandoned/failed/blocked 会把阶段标为 STOPPED，大会自动暂停等待用户处理。只有本阶段主持人可调用；其他成员不要调用。']
+        ? ['- 主持人收尾：当本阶段目标已达成或需要结束时，由本阶段主持人调用 conference_complete 提交阶段结果与阶段纪要（result 默认 completed，可选 partial/abandoned/failed/blocked；summary 必填且非空，partial 还必须填 partialReason：目标未全达成但有可交接的部分成果就用 partial，并在 partialReason 写清还差什么/为什么/下游需注意什么；不要用 completed 掩盖已知缺口，也不要把有部分成果的直接判 abandoned/failed）。completed/partial 会把阶段标为 COMPLETED，并自动开启下游阶段或自动完成大会收尾；abandoned/failed/blocked 会把阶段标为 STOPPED，大会自动暂停等待用户处理。只有本阶段主持人可调用；其他成员不要调用。']
         : ['- 本阶段没有主持人：阶段收尾与阶段纪要将由用户在 UI 填写；成员不要调用 conference_complete。']),
       '- 收到 conference_wait 的“暂无新消息”就结束本轮，不要连着重复调用；有新消息时插件会用新的 turn 叫醒你。',
     ].join('\n')
@@ -1435,7 +1603,7 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
 
   reg({
     name: 'conference_send',
-    description: '在鲸鱼娘大会里发一条会议消息。收件人必须是本阶段成员（或特殊值 all / user）。你的身份取自本次工具调用的会话。需要用户回答、确认或授权时优先使用 ask_user_question 工具；需要给用户留言、请用户稍后处理或等用户回复而不急于当场回答时，用 to:"user" 发成用户待阅（会进入主用户待阅并在鲸鱼娘大会面板顶部醒目提示，用户可答复或已知悉），不要只在普通回复正文里向用户提问/留言让用户切屏找。',
+    description: '在鲸鱼娘大会里发一条会议消息。收件人必须是本阶段成员（或特殊值 all / user）。你的身份取自本次工具调用的会话。需要用户回答、确认或授权时优先使用 ask_user_question 工具；需要给用户留言、请用户稍后处理或等用户回复而不急于当场回答时，用 to:"user" 发成用户待阅（会进入主用户待阅并在鲸鱼娘大会面板顶部醒目提示，用户可答复或已知悉），不要只在普通回复正文里向用户提问/留言让用户切屏找。本会开启公开池时，to:"all" 不填 visibility 默认 public（所有成员看同一份公开讨论，不再拆成各自私聊）；指定具体会话默认 private。public 消息会直接投递给直接收件人（进其收件箱并由门铃唤醒），同时在公开池共享，直接收件人无需再去公开池找。',
     parameters: {
       type: 'object',
       properties: {
@@ -1445,7 +1613,7 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
           description: "必填。收件人。可填：单个 sessionId；sessionId 字符串数组（可多个，自动去重）；字符串 all 表示本阶段内除你自己和 user 之外的所有会话；字符串 user 表示主用户（进入用户待阅，用户可在鲸鱼娘大会面板顶部醒目提示/待阅弹窗里查看、答复或已知悉）。需要用户回答/确认/授权时优先用 ask_user_question 工具，不要只在普通回复正文里向用户提问；需要给用户留言或请用户稍后处理时用 to:\"user\"。填 all 或 user 时不能再带其他值，all 与 user 也不能同时写。显式填的每个 sessionId 必须属于本阶段，否则报错且不发送。",
         },
         body: { type: 'string', description: '必填。消息正文。' },
-        visibility: { type: 'string', enum: ['private', 'public'], description: "可选。private（默认）仅直接收件人可见；public 仅在本会开启公开池（enable_public_pool=true）时可用，还会写入本阶段公开池，本阶段任一成员可用 conference_public 读取。未开启公开池时填 public 会被拒绝。" },
+        visibility: { type: 'string', enum: ['private', 'public'], description: "可选。本会开启公开池时：to:'all' 不填 visibility 默认 public；发给具体会话默认 private。public 仅在本会开启公开池（enable_public_pool=true）时可用：既写入本阶段公开池供所有成员读取，也直接投递给直接收件人（进收件箱并由门铃唤醒，conference_wait 可直接取到）；直接收件人不会再被公开未读/提醒重复计数。未开启公开池时填 public 会被拒绝。" },
         threadId: { type: 'string', description: '可选。线程标签（字符串，最多 200 字符）；公开池 mode=thread 可按它读取同线程消息。' },
         interject: { type: 'boolean', description: '可选。默认 false（普通消息，走排队）。填 true 时改为插话催办：to 只能是单个明确的本阶段 sessionId（不能数组/all/user）；要求你之前发给对方的消息已被对方 conference_wait 取走且超过 180 秒未回应、对方当前正在运行一个 turn、同一「你→对方」不在 60 秒冷却内。成功时直接把「来自你的插话内容」用插件消息送进对方当前轮次，不需要对方再调 conference_wait；不满足会返回错误说明原因。插话失败不记冷却，最多可再重试 2 次。' },
       },
@@ -1508,6 +1676,7 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
       const batch = list.splice(0, limit)
       const now = Date.now()
       for (const msg of batch) {
+        if (msg.visibility === 'public') markPublicHandled(m, msg.stageId, sid, msg)
         if (!msg.tracks) msg.tracks = {}
         const tr = msg.tracks[sid] || (msg.tracks[sid] = {})
         if (!tr.deliveredAt) tr.deliveredAt = now
@@ -1641,7 +1810,9 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
         const seenIdx = seenId ? all.findIndex((x) => x.id === seenId) : -1
         if (newestIdx > seenIdx) m.last_seen_public_message_id[key] = newest.id
         if (!m.publicReminderPos) m.publicReminderPos = {}
-        m.publicReminderPos[key] = m.publicPool.length
+        const newestGlobalIdx = m.publicPool.findIndex((x) => x.id === newest.id)
+        const prevPos = Number.isInteger(m.publicReminderPos[key]) ? m.publicReminderPos[key] : 0
+        m.publicReminderPos[key] = Math.max(prevPos, newestGlobalIdx + 1)
         saveState(m)
       }
       return JSON.stringify({
@@ -1655,14 +1826,14 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
 
   reg({
     name: 'conference_complete',
-    description: '阶段主持人专用：提交阶段纪要（summary）与阶段结果，正式收尾当前阶段。result 默认 completed；可选 partial（必须填 partialReason）、abandoned、failed、blocked。completed/partial 会把阶段标为 COMPLETED 并自动开启下游阶段或自动完成大会收尾；abandoned/failed/blocked 会把阶段标为 STOPPED 并使大会自动暂停（stage_result），等待用户在 UI 重载/跳过/收尾。只有本阶段主持人可调用；非主持人或没有主持人的阶段不能由成员收尾。',
+    description: '阶段主持人专用：提交阶段纪要（summary）与阶段结果，正式收尾当前阶段。先判断该用哪个结果：① completed：阶段目标全部达成、要求的交付物已完成并核对过；② partial：目标没有全部达成，但已有可用的部分成果、应交接给下游/用户（必须填 partialReason：还差什么、为什么没完成、下游要注意什么）；partial 与 completed 一样会把阶段标为 COMPLETED 并自动开启下游或自动完成大会收尾，不会暂停；③ abandoned/failed/blocked：阶段无法继续或结果不可用（阶段 STOPPED，大会自动暂停 stage_result，等用户在 UI 重载/跳过/收尾）。有已知缺口不要写 completed 掩盖，有可交接的部分成果也不要直接判 abandoned/failed。summary 必填，写清已完成内容与交付物/路径、未完成与原因、给下游的交接。只有本阶段主持人可调用；非主持人或没有主持人的阶段不能由成员收尾。',
     parameters: {
       type: 'object',
       properties: {
         stageId: { type: 'string', description: '可选。要收尾的阶段 ID；你只在唯一进行中的阶段担任主持人时可省略；同时在多个进行中的阶段担任主持人时必须填。' },
-        result: { type: 'string', enum: STAGE_RESULTS, description: '可选，默认 completed。completed=完成；partial=部分完成（必须填 partialReason）；abandoned/failed/blocked=异常结果（会让大会自动暂停，等待用户处理）。' },
-        summary: { type: 'string', description: '必填。阶段纪要正文（非空）：写清完成情况、交付结果、遗留问题以及给下游阶段的交接信息。' },
-        partialReason: { type: 'string', description: '可选。仅 result=partial 时必填：为什么只是部分完成。' },
+        result: { type: 'string', enum: STAGE_RESULTS, description: '可选，默认 completed。completed=目标全部达成并已验证；partial=目标未全部达成但已有可用/可交接的部分成果（必须填 partialReason；阶段 COMPLETED 并继续下游，不暂停）；abandoned/failed/blocked=阶段无法继续或结果不可用（阶段 STOPPED，大会暂停等待用户处理）。不要用 completed 掩盖已知缺口，也不要把有部分成果的直接选 failed/abandoned。' },
+        summary: { type: 'string', description: '必填。阶段纪要正文（非空）：写清已完成情况、交付物及路径、验证结果、遗留缺口及原因、给下游阶段的交接信息。result=partial 时也要写清已完成的部分与未完成的部分。' },
+        partialReason: { type: 'string', description: '仅 result=partial 时必填：为什么只是部分完成——明确还缺什么、为什么没完成、已交付的部分是否可用、下游或用户接下来要补什么。全部完成时不要填；选 partial 不填会被拒绝。' },
       },
       required: ['summary'],
     },
@@ -2326,7 +2497,16 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
     if (!m.messages) m.messages = {}
     m.messages[message.id] = message
     log(m, { type: 'message', message })
-    if (visibility === 'public') m.publicPool.push(message)
+    if (visibility === 'public') {
+      m.publicPool.push(message)
+      markPublicHandled(m, stage.id, toSid, message)
+    }
+    if (memberOfStage(stage, toSid)?.proxy) {
+      await deliverProxyInbound(m, stage, message, toSid)
+      saveState(m)
+      if (visibility === 'public' && m.enable_public_pool) { try { void publicReminderTick(m.id).catch(() => {}) } catch { /* ignore */ } }
+      return message
+    }
     try {
       const a = await ensureAgent(toSid)
       if (delivery === 'steer') {
@@ -2337,7 +2517,7 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
       } else {
         if (!Array.isArray(m.inbox[toSid])) m.inbox[toSid] = []
         if (!m.inbox[toSid].some((x) => x.id === message.id)) m.inbox[toSid].push(message)
-        if (S.busy.has(toSid)) {
+        if (await syncSessionBusy(toSid)) {
           S.armed.add(toSid)
           log(m, { type: 'doorbell-armed', to: toSid, messageId: message.id })
         } else {
@@ -2359,6 +2539,7 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
       throw new Error('发送给 ' + displayNameOf(m, toSid) + ' 失败：' + message.error)
     }
     saveState(m)
+    if (visibility === 'public' && m.enable_public_pool) { try { void publicReminderTick(m.id).catch(() => {}) } catch { /* ignore */ } }
     return message
   }
   async function handleSendUserMessage(body) {

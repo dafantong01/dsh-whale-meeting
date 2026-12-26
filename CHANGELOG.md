@@ -1,5 +1,16 @@
 # 更新日志
 
+## 0.1.2 — 2026-12-26
+
+- 公开池开启时，`conference_send` 的 `to:"all"` 不填 `visibility` 默认 `public`；指定具体会话默认 `private`，仅用于单独确认；显式 `visibility` 仍可覆盖。
+- 公开可见消息直接投递直接收件人（进收件箱 + 正常门铃 + `conference_wait` 直接取到；忙碌时排队、turn 结束继续送达），同时写入公开池共享；直接收件人与发送者自动标记已处理，不重复出现在其公开池 `unread`、不重复收公开池提醒；非直接收件人才收提醒。
+- 公开池提醒与 `unread` 共用 `last_seen` 游标；新 public 消息立即触发软 steer 提醒（标准成员只报条数、不附正文；proxy 非直接收件人推公开池正文摘要）；软提醒送达前刷新条数，已读过期提醒自动丢弃；`conference_public` 读取旧线程/范围不再把提醒游标推到池尾。
+- 忙/闲识别按宿主真实会话状态：主持人长 turn 运行中或等待授权/输入时不发闲置“请活跃起来”提醒，turn 结束才计闲置；门铃延后/重放、公开提醒立即投递、插话均用 `sessionController.state` 刷新忙闲（查不到回退 `S.busy`）；插话要求目标确实在运行 turn。不新增待办看板。
+- `conference_complete` 的 `partial` 语义补清：目标未全达成但有可交接部分成果用 partial 且必须填 partialReason（差什么/为什么/下游注意什么），阶段 COMPLETED 并推进下游不暂停；completed 仅用于全部达成并已验证；abandoned/failed/blocked 才暂停。工具描述、Agenda 提示、proxy 说明与 README 同步。
+- 三个特殊模式（minimal / ptc / chat）proxy 补齐：保留既有无工具回传区块采集/校验/代发/回执/去重，新增直接收件人消息内容注入（【鲸鱼娘大会·会议消息】，不要求 conference_wait）与公开池内容摘要推送（【鲸鱼娘大会·公开池摘要】，非直接收件人 proxy 成员）并推进其未读游标；proxy 插话与 chat 主持人 proxy 收尾验证通过。
+- 新增/更新测试：`tests/public-delivery.mjs`、`tests/public-steer.mjs`、`tests/proxy-modes.mjs`（minimal/ptc/chat 完整大会，含 chat 主持人收尾）、`tests/activity-accuracy.mjs`；原有 core-meeting/lock-fifo/recovery-restart/stage-notices 保持通过，共 8 套全过。
+- 未加入待办看板与引用/回复功能。
+
 ## 0.1.1 — 2026-12-26
 
 - 用户沟通规范：默认规范新增第 5 条——需要用户回答、确认或授权时优先使用 `ask_user_question`；需要给用户留言/提交待阅时使用 `conference_send` 的 `to:"user"`；阶段 Summary、默认规范与 `conference_send` 工具说明均明确提醒，不要只在普通回复正文提问或等待用户切屏。

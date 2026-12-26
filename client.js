@@ -1518,7 +1518,7 @@ window.__ModuleLoader__.load({
         setRetrying(true)
         Promise.resolve(api.refresh()).then(() => setRetrying(false), () => setRetrying(false))
       }
-      const ver = String(status.version || '0.1.1').replace(/^v/, '')
+      const ver = String(status.version || '0.1.2').replace(/^v/, '')
       const pendingInbox = api.pendingInboxSummary ? api.pendingInboxSummary() : { total: 0, meetings: [] }
       let body
       if (!loaded) {
