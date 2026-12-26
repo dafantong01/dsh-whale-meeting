@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Whalemeeting",
+    "description": "Multi-session collaboration meetings: host runtime (conference tools, stage DAG, session locks, message queues, recovery) and real-data UI (create, run view, past meetings, console)."
+  }
+}

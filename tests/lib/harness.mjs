@@ -1,0 +1,86 @@
+// Shared offline test harness for dsh-whale-meeting host tests.
+// No DSH process, no network, no GUI: simulates ctx/tools/sessionController against a temp data dir.
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+let applyPlugin = null
+
+export async function createInstance({ dataDir = null, sessionIds = ['s-A', 's-B', 's-C'] } = {}) {
+  const dir = dataDir || mkdtempSync(join(tmpdir(), 'wm-test-'))
+  process.env.WHALEMEETING_DATA_DIR = dir
+  if (!applyPlugin) {
+    const mod = await import('../../index.js')
+    applyPlugin = mod.apply
+  }
+  const routes = new Map()
+  const tools = new Map()
+  const cleanups = []
+  const box = {}
+  for (const sid of sessionIds) {
+    const cell = { msgs: [] }
+    cell.agent = {
+      session: { id: sid, header: { id: sid } },
+      ctx: { preset: 'standard' },
+      steer(m) { cell.msgs.push(contentText(m)) },
+      followup(m) { cell.msgs.push(contentText(m)) },
+    }
+    box[sid] = cell
+  }
+  const ctx = {
+    tools: { register(d) { tools.set(d.name, d); return () => { tools.delete(d.name) } } },
+    agents: { get: (sid) => box[sid]?.agent },
+    sessionController: {
+      async list() { return { items: sessionIds.map((sid) => ({ sessionId: sid, running: false, blank: false, agentPreset: 'standard', projections: { values: { title: sid } } })) } },
+      async state({ sessionId }) { return { running: false, pendingInput: [] } },
+    },
+    webServer: { register(d) { routes.set(d.path, d); return () => { routes.delete(d.path) } } },
+    get(n) {
+      if (n === 'agentPresets') return { presetForSession: () => 'standard' }
+      if (n === 'sessionTitle') return { get: (s) => ({ title: s.id }) }
+      return undefined
+    },
+    on() { return () => {} },
+    effect(fn) { const c = fn(); if (typeof c === 'function') cleanups.push(c) },
+  }
+  applyPlugin(ctx)
+  async function raw(route, req, p) {
+    let out = ''
+    const res = { statusCode: 0, setHeader() {}, end(s) { out += s } }
+    await route.handler(req, res, p)
+    let parsed = null
+    try { parsed = JSON.parse(out) } catch {}
+    return { status: res.statusCode, ...(parsed || {}), raw: out }
+  }
+  const token = readFileSync(join(dir, 'dev-token.txt'), 'utf8')
+  const dev = async (action, params = {}) => await raw(routes.get('/whalemeeting/api'), { method: 'POST', headers: { 'x-whalemeeting-token': token }, body: { do: action, ...params } }, undefined)
+  async function callTool(name, sid, args = {}) {
+    try {
+      const raw = await tools.get(name).execute(args, { agent: box[sid].agent })
+      return { ok: true, raw, json: JSON.parse(raw) }
+    } catch (e) {
+      return { ok: false, error: String(e?.message || e) }
+    }
+  }
+  await dev('recovery_report')
+  function dispose() {
+    for (const c of cleanups) { try { c() } catch {} }
+    cleanups.length = 0
+  }
+  function removeData() { try { rmSync(dir, { recursive: true, force: true }) } catch {} }
+  return { dir, routes, tools, box, dev, raw, callTool, dispose, removeData, sessionIds }
+}
+
+function contentText(m) {
+  if (!m) return ''
+  if (typeof m.content === 'string') return m.content
+  if (Array.isArray(m.content)) return m.content.map((x) => x?.text || '').join('\n')
+  return ''
+}
+
+export function makeChecks() {
+  let failed = 0
+  const check = (cond, msg) => { if (cond) console.log('ok  ', msg); else { failed++; console.error('FAIL', msg) } }
+  const finish = (name) => { console.log((failed ? 'FAILED ' : 'PASSED ') + name + (failed ? ' (' + failed + ' failed)' : '')); return failed ? 1 : 0 }
+  return { check, finish }
+}
