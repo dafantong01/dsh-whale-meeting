@@ -36,6 +36,71 @@ window.__ModuleLoader__.load({
       const ids = normalizeSpecialReqs(v)
       return ids.length ? ids.map((id) => (specialReqOf(id) ? specialReqOf(id).sentence : id)).join('\n') : '（无）'
     }
+    // ---------- 并行阶段成员规则（与 host 校验同口径；UI 实时提示/拦截） ----------
+    function computeStageLevelsUi(stages, edges) {
+      const byKey = new Map((stages || []).map((s) => [s.key, s]))
+      const preds = new Map((stages || []).map((s) => [s.key, []]))
+      for (const e of edges || []) if (byKey.has(e.from) && byKey.has(e.to)) preds.get(e.to).push(e.from)
+      const levels = new Map()
+      const visiting = new Set()
+      const levelOf = (key) => {
+        if (levels.has(key)) return levels.get(key)
+        if (visiting.has(key)) throw new Error('阶段依赖成环')
+        visiting.add(key)
+        let lv = 1
+        for (const p of preds.get(key) || []) lv = Math.max(lv, levelOf(p) + 1)
+        visiting.delete(key)
+        levels.set(key, lv)
+        return lv
+      }
+      for (const s of stages || []) levelOf(s.key)
+      return levels
+    }
+    function findParallelConflictsUi(stages, edges, candidates) {
+      let levels
+      try { levels = computeStageLevelsUi(stages, edges) } catch { return [] }
+      const buckets = new Map()
+      for (const st of stages || []) {
+        const lv = levels.get(st.key)
+        if (!buckets.has(lv)) buckets.set(lv, new Map())
+        const bucket = buckets.get(lv)
+        const host = st.hostSessionId && st.hostSessionId !== 'none' ? st.hostSessionId : null
+        for (const m of st.members || []) {
+          const sid = typeof m === 'string' ? m : m?.sessionId
+          if (!sid) continue
+          let rec = bucket.get(sid)
+          if (!rec) { rec = { stages: [], ordinary: [] }; bucket.set(sid, rec) }
+          rec.stages.push(st)
+          if (host !== sid) rec.ordinary.push(st)
+        }
+      }
+      const nameOf = (st, idx) => st.name || ('阶段 ' + (idx + 1))
+      const candName = (sid) => {
+        const c = (candidates || []).find((x) => x.sessionId === sid)
+        return c ? c.title : shortSid(sid)
+      }
+      const out = []
+      for (const level of [...buckets.keys()].sort((a, b) => a - b)) {
+        for (const [sessionId, rec] of buckets.get(level)) {
+          if (rec.stages.length < 2 || rec.ordinary.length === 0) continue
+          out.push({
+            level, sessionId, displayName: candName(sessionId),
+            stageKeys: rec.stages.map((s) => s.key),
+            stageNames: rec.stages.map((s) => nameOf(s, (stages || []).indexOf(s))),
+            ordinaryStageNames: rec.ordinary.map((s) => nameOf(s, (stages || []).indexOf(s))),
+            reason: rec.ordinary.length === rec.stages.length ? 'parallel-ordinary-member' : 'host-is-ordinary-elsewhere',
+          })
+        }
+      }
+      return out
+    }
+    function formatParallelConflictUi(c) {
+      const stagesText = c.stageNames.map((n) => '「' + n + '」').join('、')
+      if (c.reason === 'host-is-ordinary-elsewhere') {
+        return '第 ' + c.level + ' 层并行阶段 ' + stagesText + ' 不能共用普通成员「' + c.displayName + '」：在「' + c.ordinaryStageNames.join('」「') + '」是普通成员；同层只有在这些阶段全部担任主持人才能共用，不同层级可以复用成员。'
+      }
+      return '第 ' + c.level + ' 层并行阶段 ' + stagesText + ' 不能共用普通成员「' + c.displayName + '」：同层只可共用主持人，不同层级可以复用成员。'
+    }
     const DEFAULT_NORMS = [
       '涉及需要直接操作其他会话或宿主，或其它高风险操作前：先用 ask_user_question 工具问用户，征得同意，或由用户手动处理。',
       '同一时间最多只允许一个会话使用 computer use。',
@@ -283,6 +348,7 @@ window.__ModuleLoader__.load({
       const rootRef = useRef(null)
       const btnRef = useRef(null)
       const isSel = (sid) => selected.some((m) => m.sessionId === sid)
+      const conflictHintFor = props.conflictHintFor || (() => '')
       useEffect(() => {
         if (!open) return
         const hasDoc = typeof document !== 'undefined' && document.addEventListener
@@ -349,14 +415,16 @@ window.__ModuleLoader__.load({
             : filtered.map((c) => {
               const sel = isSel(c.sessionId)
               const locked = !!c.occupiedBy && !sel
-              return h('label', { key: c.sessionId, className: 'wm-ms-opt' + (locked ? ' locked' : ''), style: { cursor: locked ? 'not-allowed' : 'pointer' }, title: c.occupiedBy ? ('已被 ' + c.occupiedBy + ' 占用，不可选') : (c.mode === 'chat' ? '聊天模式：无工具回传（proxy 约定结构）' : '') },
+              const conflictHint = conflictHintFor(c.sessionId) || ''
+              return h('label', { key: c.sessionId, className: 'wm-ms-opt' + (locked ? ' locked' : ''), style: { cursor: locked ? 'not-allowed' : 'pointer' }, title: [c.occupiedBy ? ('已被 ' + c.occupiedBy + ' 占用，不可选') : '', conflictHint].filter(Boolean).join('；') || (c.mode === 'chat' ? '聊天模式：无工具回传（proxy 约定结构）' : '') },
                 h('input', { type: 'checkbox', checked: sel, disabled: locked, onChange: () => toggleOne(c), style: { marginTop: 2 } }),
                 h('span', { className: 'wm-ms-main' },
                   h('span', null,
                     h('span', { style: { fontWeight: 500 } }, c.title),
                     h('span', { className: 'wm-mode', style: { marginLeft: 6 } }, '[' + (MODE_LABEL[c.mode] || c.mode) + '] ' + capOf(c.mode))),
                   h('span', { className: 'wm-hint', style: { marginTop: 0, wordBreak: 'break-all' } }, shortSid(c.sessionId)),
-                  c.occupiedBy ? h('span', { className: 'wm-warn' }, '已被 ' + c.occupiedBy + ' 占用，不可选') : null))
+                  c.occupiedBy ? h('span', { className: 'wm-warn' }, '已被 ' + c.occupiedBy + ' 占用，不可选') : null,
+                  conflictHint ? h('span', { className: 'wm-warn' }, '⚠ 同层并行冲突：' + conflictHint) : null))
             }))) : null
       return h('div', { ref: rootRef, style: { position: 'relative' } },
         h('button', { ref: btnRef, type: 'button', className: 'wm-input wm-ms-trigger', 'aria-expanded': open, 'aria-haspopup': 'listbox', onClick: toggleOpen },
@@ -369,6 +437,8 @@ window.__ModuleLoader__.load({
     function FlowStageEditModal(props) {
       const st = props.stage
       const cands = props.candidates
+      const stageKey = props.stageKey || st.key
+      const [modalError, setModalError] = useState('')
       const [f, setF] = useState(() => ({
         name: st.name || '', goal: st.goal || '', generalNotes: st.generalNotes || '',
         hostSessionId: st.hostSessionId || 'none', timeLimitMin: st.timeLimitMin || '',
@@ -378,6 +448,29 @@ window.__ModuleLoader__.load({
       const [memberMenuOpen, setMemberMenuOpen] = useState(false)
       const selectableMembers = cands
       const set = (patch) => setF((prev) => Object.assign({}, prev, patch))
+      const normalizedHost = f.hostSessionId && f.hostSessionId !== 'none' ? f.hostSessionId : null
+      const previewStages = (props.allStages || []).map((s) => s.key === stageKey
+        ? Object.assign({}, s, { name: f.name, goal: f.goal, generalNotes: f.generalNotes, hostSessionId: normalizedHost, timeLimitMin: f.timeLimitMin, specialRequirements: f.specialRequirements, members: f.members })
+        : s)
+      const allConflicts = findParallelConflictsUi(previewStages, props.edges || [], cands)
+      const myConflicts = allConflicts.filter((c) => c.stageKeys.includes(stageKey))
+      const conflictHintFor = (sid) => {
+        const selected = f.members.some((m) => m.sessionId === sid)
+        if (selected) {
+          const c = myConflicts.find((x) => x.sessionId === sid)
+          return c ? formatParallelConflictUi(c) : ''
+        }
+        // Hypothetically add as ordinary member (unless the host is set to it below); warn, never silently change host.
+        const trial = previewStages.map((s) => s.key === stageKey ? Object.assign({}, s, { members: f.members.concat([{ sessionId: sid, note: '' }]) }) : s)
+        const cs = findParallelConflictsUi(trial, props.edges || [], cands).filter((c) => c.sessionId === sid && c.stageKeys.includes(stageKey))
+        return cs.length ? formatParallelConflictUi(cs[0]) : ''
+      }
+      const saveStage = () => {
+        const conflicts = findParallelConflictsUi(previewStages, props.edges || [], cands).filter((c) => c.stageKeys.includes(stageKey))
+        if (conflicts.length) { setModalError('同层并行阶段成员冲突：' + conflicts.map(formatParallelConflictUi).join('；')); return }
+        setModalError('')
+        props.onSave(f)
+      }
       const toggleMember = (sid) => {
         const cc = cands.find((x) => x.sessionId === sid)
         if (cc && cc.occupiedBy) return
@@ -399,9 +492,11 @@ window.__ModuleLoader__.load({
         title: '编辑阶段 · ' + (f.name || '（未命名）'), onClose: props.onClose, width: 760,
         footer: [
           h('button', { key: 'c', className: 'wm-btn', onClick: props.onClose }, '取消'),
-          h('button', { key: 's', className: 'wm-btn primary', onClick: () => props.onSave(f) }, '保存阶段'),
+          h('button', { key: 's', className: 'wm-btn primary', onClick: saveStage }, '保存阶段'),
         ],
       },
+      modalError ? h('div', { className: 'wm-error' }, '⚠ ' + modalError) : null,
+      myConflicts.length ? h('div', { className: 'wm-error', style: { marginTop: 0 } }, '⚠ ' + myConflicts.map(formatParallelConflictUi).join('；')) : null,
       h('div', { className: 'wm-row' }, h('div', { className: 'wm-row-label' }, '阶段名'), h('div', { className: 'wm-row-body' }, h('input', { className: 'wm-input', value: f.name, placeholder: '例如：方案评审', onChange: (e) => set({ name: e.target.value }) }))),
       h('div', { className: 'wm-row' }, h('div', { className: 'wm-row-label' }, '阶段目标'), h('div', { className: 'wm-row-body' }, h('textarea', { className: 'wm-textarea', rows: 2, value: f.goal, onChange: (e) => set({ goal: e.target.value }) }))),
       h('div', { className: 'wm-row' }, h('div', { className: 'wm-row-label' }, '阶段通用说明'), h('div', { className: 'wm-row-body' }, h('textarea', { className: 'wm-textarea', rows: 3, value: f.generalNotes, onChange: (e) => set({ generalNotes: e.target.value }) }))),
@@ -423,13 +518,13 @@ window.__ModuleLoader__.load({
           f.specialRequirements.includes('readOnly') ? h('div', { className: 'wm-hint' }, '已选「只读模式」：与它互斥的「允许修改/写入工作区文件」「允许执行终端命令」已禁用；取消只读后可再选。') : null)),
       h('div', { className: 'wm-row' }, h('div', { className: 'wm-row-label' }, '成员'), h('div', { className: 'wm-row-body' },
         h(MemberMultiSelect, {
-          candidates: cands, value: f.members,
+          candidates: cands, value: f.members, conflictHintFor,
           onChange: (members) => {
             const host = (f.hostSessionId !== 'none' && !members.some((m) => m.sessionId === f.hostSessionId)) ? 'none' : f.hostSessionId
-            set({ members, hostSessionId: host })
+            set({ members, hostSessionId: host }); setModalError('')
           },
         }),
-        h('div', { className: 'wm-hint', style: { marginTop: 2 } }, '点开下拉勾选成员，可搜索、全选当前结果或清空；已被其他大会占用的会话置灰并标注占用者，不可选。'),
+        h('div', { className: 'wm-hint', style: { marginTop: 2 } }, '点开下拉勾选成员，可搜索、全选当前结果或清空；已被其他大会占用的会话置灰并标注占用者，不可选。同层并行阶段只能共用主持人（同一会话须在这些阶段全部担任主持人），普通成员不得重复；不同层级可以复用成员。冲突时保存阶段会被拦截。'),
         f.members.map((m) => { const c = candidateOfCache(cands, m.sessionId); return h('div', { className: 'wm-member-row', key: m.sessionId }, h('div', { className: 'wm-member-name' }, c ? c.title : m.sessionId), h('textarea', { className: 'wm-textarea wm-note', rows: 1, value: m.note, placeholder: '分工备注（不限字数）', onChange: (e) => setNote(m.sessionId, e.target.value) })) })))
       )
     }
@@ -551,9 +646,13 @@ window.__ModuleLoader__.load({
         { name: 'bottom', style: { left: FLOW_CARD_W / 2 - 6, bottom: -6 } },
         { name: 'left', style: { left: -6, top: FLOW_CARD_H / 2 - 6 } },
       ]
+      let levelMap = new Map()
+      try { levelMap = computeStageLevelsUi(stages, edges) } catch { /* cycle should be prevented by canvas */ }
+      const parallelConflicts = findParallelConflictsUi(stages, edges, cands)
       return h('div', null,
         editingKey ? h(FlowStageEditModal, {
           stage: stages.find((s) => s.key === editingKey) || stages[0], candidates: cands,
+          allStages: stages, edges, stageKey: editingKey,
           onClose: () => setEditingKey(null),
           onSave: (f) => { props.patchStage(editingKey, f); setEditingKey(null); setMsg('已保存阶段配置。') },
         }) : null,
@@ -562,6 +661,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'wm-hint', style: { marginBottom: 4 } }, '拖卡片移动；从卡片四边的小圆点按住拖到另一个阶段上松手 → 连线。单向：方向只看起点→终点，与从哪个口拉出无关。会成环则连不上、线消失。点一下连线可删除它。'),
           h('div', { className: 'wm-hint', style: { marginBottom: 6 } }, '双击卡片编辑该阶段全部配置；右上角 ＋ 复制一张无连线的相同卡片；垃圾桶删除阶段（连同它的连线）。'),
           msg ? h('div', { className: 'wm-hint', style: { marginBottom: 6, color: 'var(--dsw-alias-state-warn-primary)' } }, msg) : null,
+          parallelConflicts.length ? h('div', { className: 'wm-error', style: { marginBottom: 6, marginTop: 0 } }, '⚠ 同层并行成员冲突：' + parallelConflicts.map(formatParallelConflictUi).join('；')) : null,
           h('div', { className: 'wm-flow-wrap' },
             h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6, flexWrap: 'wrap' } },
               h('button', { type: 'button', className: 'wm-btn small', title: '缩小', onClick: () => zoomBy(-0.1) }, '－'),
@@ -596,7 +696,7 @@ window.__ModuleLoader__.load({
                   h('button', { type: 'button', title: '复制这个阶段（复制一张无连线的相同卡片）', onClick: (e) => { e.stopPropagation(); dupStage(s) }, onMouseDown: (e) => e.stopPropagation(), style: { width: 20, height: 20, borderRadius: '50%', border: '1px solid var(--dsw-alias-border-l2)', background: 'var(--dsw-alias-bg-layer-2)', cursor: 'pointer', fontSize: 12, lineHeight: 1, padding: 0 } }, '＋'),
                   h('button', { type: 'button', title: '删除阶段（连同与它相连的线）', onClick: (e) => { e.stopPropagation(); delStage(s) }, onMouseDown: (e) => e.stopPropagation(), style: { border: 'none', background: 'none', cursor: 'pointer', fontSize: 12, padding: 0 } }, '🗑'))),
               h('div', { style: { marginTop: 3, fontSize: 11.5, lineHeight: 1.35, color: 'var(--dsw-alias-label-secondary)', maxHeight: 32, overflow: 'hidden' } }, s.goal || '（未填阶段目标）'),
-              h('div', { style: { marginTop: 2, fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, '主持人：' + host),
+              h('div', { style: { marginTop: 2, fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, '主持人：' + host + ' · 第 ' + (levelMap.get(s.key) || '?') + ' 层'),
               ports.map((p) => h('div', { key: p.name, title: '按住拖到另一个阶段上松手即可连线（方向：本阶段 → 目标阶段）', onMouseDown: (e) => { e.stopPropagation(); e.preventDefault(); const pt = canvasPoint(e); setLink({ from: s.key, x: pt.x, y: pt.y }) }, onDoubleClick: (e) => e.stopPropagation(), style: Object.assign({ position: 'absolute', width: 12, height: 12, borderRadius: '50%', background: 'var(--dsw-alias-brand-primary)', border: '2px solid var(--dsw-alias-bg-layer-1)', cursor: 'crosshair', zIndex: 2 }, p.style) }))
             ) })
               )
@@ -625,6 +725,7 @@ window.__ModuleLoader__.load({
       const patchStage = (key, patch) => setStages((prev) => prev.map((s) => (s.key === key ? Object.assign({}, s, patch) : s)))
       const addStage = () => { setStages((prev) => prev.concat([emptyStage(nextKey)])); setNextKey((k) => k + 1) }
       const removeStage = (key) => { setStages((prev) => prev.length <= 1 ? prev : prev.filter((s) => s.key !== key)); setEdges((prev) => prev.filter((e) => e.from !== key && e.to !== key)) }
+      const parallelConflicts = findParallelConflictsUi(stages, edges, candidates)
 
       const toggleMember = (key, sid) => {
         const st = stages.find((x) => x.key === key)
@@ -666,6 +767,8 @@ window.__ModuleLoader__.load({
             if (!Number.isInteger(tl) || tl < 5 || tl % 5 !== 0) return setError('阶段 ' + (i + 1) + '：时限预算必须是 ≥5 且为 5 的倍数的整数分钟（如 5、10、15…），或留空表示不限时。')
           }
         }
+        const pc = findParallelConflictsUi(stages, edges, candidates)
+        if (pc.length) return setError('同层并行阶段成员冲突：' + pc.map(formatParallelConflictUi).join('；'))
         setBusy(true)
         try {
           const draft = {
@@ -755,6 +858,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'wm-card-title' }, '默认规范（所有大会自带，随 Summary 发出）'),
           h('ol', { className: 'wm-norms' }, DEFAULT_NORMS.map((n, i) => h('li', { key: i }, n)))),
 
+        parallelConflicts.length ? h('div', { className: 'wm-error' }, '⚠ 同层并行阶段成员冲突：' + parallelConflicts.map(formatParallelConflictUi).join('；')) : null,
         error ? h('div', { className: 'wm-error' }, '⚠ ' + error) : null,
         h('div', { className: 'wm-flex', style: { marginTop: 4 } },
           h('button', { className: 'wm-btn primary', disabled: busy, onClick: start }, busy ? '正在创建…' : '创建并启动大会'),
@@ -1518,7 +1622,7 @@ window.__ModuleLoader__.load({
         setRetrying(true)
         Promise.resolve(api.refresh()).then(() => setRetrying(false), () => setRetrying(false))
       }
-      const ver = String(status.version || '0.1.2').replace(/^v/, '')
+      const ver = String(status.version || '0.1.3').replace(/^v/, '')
       const pendingInbox = api.pendingInboxSummary ? api.pendingInboxSummary() : { total: 0, meetings: [] }
       let body
       if (!loaded) {

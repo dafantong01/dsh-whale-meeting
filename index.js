@@ -11,7 +11,7 @@ export const name = 'whalemeeting'
 export const inject = ['tools', 'agents', 'webServer', 'sessionController']
 
 const HERE = dirname(fileURLToPath(import.meta.url))
-const PLUGIN_VERSION = '0.1.2'
+const PLUGIN_VERSION = '0.1.3'
 const DATA_ROOT = process.env.WHALEMEETING_DATA_DIR || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'whalemeeting-data')
 const DEV_TOKEN = randomBytes(18).toString('hex')
 const MAX_MESSAGES_PER_WAIT = 5
@@ -69,6 +69,80 @@ function shortSid(sid) {
   const s = String(sid ?? '')
   return s.length > 8 ? '…' + s.slice(-6) : s
 }
+
+// ---------- parallel-stage membership rules (V1.4 / TC-44) ----------
+// Level = earliest possible wave: roots are level 1; any other stage is
+// 1 + max(level of its direct predecessors). Same-level stages are parallel.
+export function computeStageLevels(stages, edges) {
+  const byId = new Map((stages || []).map((s) => [s.id, s]))
+  const preds = new Map((stages || []).map((s) => [s.id, []]))
+  for (const e of edges || []) {
+    if (byId.has(e.from) && byId.has(e.to)) preds.get(e.to).push(e.from)
+  }
+  const levels = new Map()
+  const visiting = new Set()
+  const levelOf = (id) => {
+    if (levels.has(id)) return levels.get(id)
+    if (visiting.has(id)) throw new Error('阶段依赖成环，无法计算层级')
+    visiting.add(id)
+    let lv = 1
+    for (const pid of preds.get(id) || []) lv = Math.max(lv, levelOf(pid) + 1)
+    visiting.delete(id)
+    levels.set(id, lv)
+    return lv
+  }
+  for (const s of stages || []) levelOf(s.id)
+  return levels
+}
+
+// Only a session that hosts EVERY same-level stage it appears in may be shared
+// across those parallel stages. Any occurrence as an ordinary member makes the
+// session a duplicate ordinary member (including host-in-one + member-in-another).
+// Stages on different levels may reuse the same session freely.
+export function findParallelMemberConflicts(stages, edges, titles = {}) {
+  const levels = computeStageLevels(stages, edges)
+  const buckets = new Map() // level -> Map<sessionId, { stages:[], ordinary:[] }>
+  for (const st of stages || []) {
+    const lv = levels.get(st.id)
+    if (!buckets.has(lv)) buckets.set(lv, new Map())
+    const bucket = buckets.get(lv)
+    for (const mem of st.members || []) {
+      const sid = typeof mem === 'string' ? mem : mem?.sessionId
+      if (!sid) continue
+      let rec = bucket.get(sid)
+      if (!rec) { rec = { stages: [], ordinary: [] }; bucket.set(sid, rec) }
+      rec.stages.push(st)
+      if (st.hostSessionId !== sid) rec.ordinary.push(st)
+    }
+  }
+  const conflicts = []
+  for (const level of [...buckets.keys()].sort((a, b) => a - b)) {
+    for (const [sessionId, rec] of buckets.get(level)) {
+      if (rec.stages.length < 2 || rec.ordinary.length === 0) continue
+      conflicts.push({
+        level, sessionId,
+        displayName: (titles && titles[sessionId]) || '',
+        stageIds: rec.stages.map((x) => x.id),
+        stageNames: rec.stages.map((x) => x.name || x.goal || x.key || x.id),
+        ordinaryStageIds: rec.ordinary.map((x) => x.id),
+        ordinaryStageNames: rec.ordinary.map((x) => x.name || x.goal || x.key || x.id),
+        reason: rec.ordinary.length === rec.stages.length ? 'parallel-ordinary-member' : 'host-is-ordinary-elsewhere',
+      })
+    }
+  }
+  return conflicts
+}
+
+export function formatParallelConflictError(conflicts) {
+  return (conflicts || []).map((c) => {
+    const stagesText = c.stageNames.map((n) => `「${n}」`).join('、')
+    const name = c.displayName || shortSid(c.sessionId)
+    let roleText = '是普通成员'
+    if (c.reason === 'host-is-ordinary-elsewhere') roleText = `在${c.ordinaryStageNames.map((n) => `「${n}」`).join('、')}是普通成员`
+    return `同层级（第 ${c.level} 层）并行阶段 ${stagesText} 不能共用普通成员「${name}」（${c.sessionId}）：该会话${roleText}；同一会话只有在这些同层阶段全部担任主持人时才能共用，不同层级可以复用成员`
+  }).join('；')
+}
+
 function fmtTime(t) {
   if (!t) return '—'
   try { return new Date(t).toLocaleString('zh-CN', { hour12: false }) } catch { return String(t) }
@@ -235,6 +309,7 @@ export function apply(ctx) {
       lockConflicts: m.lockConflicts || [], titles: m.titles || {}, queuedAt: m.queuedAt || null,
       last_seen_public_message_id: m.last_seen_public_message_id || {}, publicReminderPos: m.publicReminderPos || {},
       interjectState: m.interjectState || {}, proxySeen: m.proxySeen || {}, publicSeenByStage: m.publicSeenByStage || {},
+      summarySent: m.summarySent || {},
       recoveryIssues: Array.isArray(m.recoveryIssues) ? m.recoveryIssues.slice() : [],
       networkHealth: m.networkHealth || {},
       stages: (m.stages || []).map((st) => ({
@@ -763,13 +838,16 @@ export function apply(ctx) {
     m.startedAt = m.startedAt || Date.now()
     log(m, { type: 'meeting-start', stageIds: m.stages.filter((s) => predecessors(m, s.id).length === 0).map((s) => s.id) })
     const results = []
+    const prepared = []
     for (const st of m.stages) {
       if (m.state !== 'ACTIVE' || (m.generation || 0) !== gen) return results
       if (predecessors(m, st.id).length === 0) {
-        results.push(...await startStage(m, st))
-        if (m.state !== 'ACTIVE' || (m.generation || 0) !== gen) return results
+        const p = await prepareStage(m, st)
+        if (p) prepared.push(p)
       }
     }
+    if (m.state !== 'ACTIVE' || (m.generation || 0) !== gen) return results
+    if (prepared.length) results.push(...await announcePreparedStages(m, prepared))
     if (m.state !== 'ACTIVE' || (m.generation || 0) !== gen) return results
     startReminder(m)
     startTimeTimer(m)
@@ -849,7 +927,7 @@ export function apply(ctx) {
     if (!m || typeof m !== 'object') return ['invalid-snapshot']
     if (m.id !== expectedId) issues.push('id-mismatch')
     if (!['DRAFT', 'ACTIVE', 'PAUSED'].includes(m.state)) issues.push('unexpected-state:' + String(m.state))
-    for (const k of ['messages', 'inbox', 'titles', 'interjectState', 'publicReminderPos', 'last_seen_public_message_id', 'proxySeen', 'publicSeenByStage', 'networkHealth']) {
+    for (const k of ['messages', 'inbox', 'titles', 'interjectState', 'publicReminderPos', 'last_seen_public_message_id', 'proxySeen', 'publicSeenByStage', 'networkHealth', 'summarySent']) {
       if (!m[k] || typeof m[k] !== 'object' || Array.isArray(m[k])) {
         if (k === 'messages' || k === 'inbox') issues.push('missing-' + k)
         m[k] = {}
@@ -1461,7 +1539,60 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
   }
 
   // ---------- stage lifecycle ----------
-  async function startStage(m, stage) {
+  function buildConferenceSummaryLines(m) {
+    return [
+      '【鲸鱼娘大会 · 阶段开始】',
+      'Conference Summary',
+      `- 大会标题：${m.title}`,
+      `- 整体目标：${m.goal}`,
+      ...(m.generalNotes ? [`- 大会通用说明：${m.generalNotes}`] : []),
+      '- 默认规范（所有大会自带）：',
+      ...DEFAULT_NORMS.map((n, i) => `  ${i + 1}. ${n}`),
+    ]
+  }
+
+  function buildStageAgendaLines(m, stage) {
+    const specialIds = normalizeSpecialRequirements(stage.specialRequirements)
+    const specialLines = specialIds.length
+      ? ['- 特殊要求：', ...specialIds.map((id) => `  · ${SPECIAL_REQUIREMENTS.find((o) => o.id === id).sentence}`)]
+      : ['- 特殊要求：无']
+    const hostLine = stage.hostSessionId ? `${displayNameOf(m, stage.hostSessionId)}（${stage.hostSessionId}）` : '无（由用户判断阶段结束）'
+    const memberLines = stage.members.map((x) => `  · ${displayNameOf(m, x.sessionId)}（${x.sessionId}）[${x.mode || '?'}]${x.sessionId === stage.hostSessionId ? '【主持人】' : ''}`)
+    const preds = predecessors(m, stage.id)
+    const predLines = []
+    for (const p of preds) {
+      if (p.state === 'SKIPPED') {
+        predLines.push(`- 前驱阶段「${p.goal || p.name}」（${p.id}）被跳过，无阶段纪要。`)
+      } else if (p.summary) {
+        predLines.push(`- 来自直接前驱阶段「${p.goal || p.name}」（${p.id}，结果：${p.result || 'completed'}）的阶段纪要原文：`, '', p.summary, '')
+      } else {
+        predLines.push(`- 直接前驱阶段「${p.goal || p.name}」（${p.id}）没有阶段纪要原文。`)
+      }
+    }
+    return [
+      'Stage Agenda',
+      `- 阶段 ID：${stage.id}`,
+      `- 本阶段 nonce：${stage.nonce || '（尚未生成）'}`,
+      `- 当前阶段目标：${stage.goal || '（未填写）'}`,
+      ...(stage.generalNotes ? [`- 阶段通用说明：${stage.generalNotes}`] : []),
+      `- 主持人：${hostLine}`,
+      '- 成员：',
+      ...memberLines,
+      ...specialLines,
+      ...(preds.length ? ['', '直接前驱阶段纪要：', ...predLines] : []),
+      ...(m.enable_public_pool
+        ? ['- 会议工具：conference_send 发消息 / conference_wait 收消息 / conference_status 看状态 / conference_public 读公开池（本会已开启公开池；多阶段并行时读公开池要带 stageId）。']
+        : ['- 会议工具：conference_send 发消息（本会未开启公开池：只能用 private 并明确指定接收方，不允许 public）/ conference_wait 收消息 / conference_status 看状态；conference_public 不可用。']),
+      '- 用户沟通：需要用户回答、确认或授权时，优先使用 ask_user_question 工具；需要给用户留言或提交待阅（不要求马上回答）时，用 conference_send 的 to:"user"（进入用户待阅，会在鲸鱼娘大会面板顶部醒目提示，用户可答复或已知悉）。不要只在普通回复正文里向用户提问或等待用户切屏。',
+      ...(stage.hostSessionId
+        ? ['- 主持人收尾：当本阶段目标已达成或需要结束时，由本阶段主持人调用 conference_complete 提交阶段结果与阶段纪要（result 默认 completed，可选 partial/abandoned/failed/blocked；summary 必填且非空，partial 还必须填 partialReason：目标未全达成但有可交接的部分成果就用 partial，并在 partialReason 写清还差什么/为什么/下游需注意什么；不要用 completed 掩盖已知缺口，也不要把有部分成果的直接判 abandoned/failed）。completed/partial 会把阶段标为 COMPLETED，并自动开启下游阶段或自动完成大会收尾；abandoned/failed/blocked 会把阶段标为 STOPPED，大会自动暂停等待用户处理。只有本阶段主持人可调用；其他成员不要调用。']
+        : ['- 本阶段没有主持人：阶段收尾与阶段纪要将由用户在 UI 填写；成员不要调用 conference_complete。']),
+      '- 收到 conference_wait 的“暂无新消息”就结束本轮，不要连着重复调用；有新消息时插件会用新的 turn 叫醒你。',
+    ]
+  }
+
+  // Initialize stage state, probe member modes, and prepare (not yet send) its announcement.
+  async function prepareStage(m, stage) {
     stage.state = 'ACTIVE'
     stage.startedAt = Date.now()
     stage.endedAt = null
@@ -1493,69 +1624,81 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
         log(m, { type: 'mode-probe-error', stageId: stage.id, sessionId: mem.sessionId, error: String(e?.message || e) })
       }
     }
-    if (!live()) return []
-    const specialIds = normalizeSpecialRequirements(stage.specialRequirements)
-    const specialLines = specialIds.length
-      ? ['- 特殊要求：', ...specialIds.map((id) => `  · ${SPECIAL_REQUIREMENTS.find((o) => o.id === id).sentence}`)]
-      : ['- 特殊要求：无']
-    const hostLine = stage.hostSessionId ? `${displayNameOf(m, stage.hostSessionId)}（${stage.hostSessionId}）` : '无（由用户判断阶段结束）'
-    const memberLines = stage.members.map((x) => `  · ${displayNameOf(m, x.sessionId)}（${x.sessionId}）[${x.mode || '?'}]${x.sessionId === stage.hostSessionId ? '【主持人】' : ''}`)
-    const preds = predecessors(m, stage.id)
-    const predLines = []
-    for (const p of preds) {
-      if (p.state === 'SKIPPED') {
-        predLines.push(`- 前驱阶段「${p.goal || p.name}」（${p.id}）被跳过，无阶段纪要。`)
-      } else if (p.summary) {
-        predLines.push(`- 来自直接前驱阶段「${p.goal || p.name}」（${p.id}，结果：${p.result || 'completed'}）的阶段纪要原文：`, '', p.summary, '')
-      } else {
-        predLines.push(`- 直接前驱阶段「${p.goal || p.name}」（${p.id}）没有阶段纪要原文。`)
+    if (!live()) return null
+    return { stage, gen, nonce: myNonce, agentsBySid, live }
+  }
+
+  // Deliver a batch of prepared stages. A host shared by multiple stages in the same
+  // meeting receives the fixed Conference Summary at most once; every stage's own
+  // Stage Agenda (stageId/nonce/preds/proxy instructions) is always delivered.
+  async function announcePreparedStages(m, preparedList) {
+    const list = (preparedList || []).filter((p) => p && p.live && p.live())
+    if (!list.length) return []
+    if (!m.summarySent || typeof m.summarySent !== 'object' || Array.isArray(m.summarySent)) m.summarySent = {}
+    const hostStageCount = new Map()
+    for (const st of m.stages || []) {
+      if (!st || !st.hostSessionId) continue
+      hostStageCount.set(st.hostSessionId, (hostStageCount.get(st.hostSessionId) || 0) + 1)
+    }
+    // Group by session in deterministic stage/member order.
+    const groups = new Map()
+    for (const p of list) {
+      for (const mem of p.stage.members || []) {
+        if (!groups.has(mem.sessionId)) groups.set(mem.sessionId, [])
+        groups.get(mem.sessionId).push({ p, mem })
       }
     }
-    const baseText = [
-      '【鲸鱼娘大会 · 阶段开始】',
-      'Conference Summary',
-      `- 大会标题：${m.title}`,
-      `- 整体目标：${m.goal}`,
-      ...(m.generalNotes ? [`- 大会通用说明：${m.generalNotes}`] : []),
-      '- 默认规范（所有大会自带）：',
-      ...DEFAULT_NORMS.map((n, i) => `  ${i + 1}. ${n}`),
-      '',
-      'Stage Agenda',
-      `- 阶段 ID：${stage.id}`,
-      `- 当前阶段目标：${stage.goal || '（未填写）'}`,
-      ...(stage.generalNotes ? [`- 阶段通用说明：${stage.generalNotes}`] : []),
-      `- 主持人：${hostLine}`,
-      '- 成员：',
-      ...memberLines,
-      ...specialLines,
-      ...(preds.length ? ['', '直接前驱阶段纪要：', ...predLines] : []),
-      ...(m.enable_public_pool
-        ? ['- 会议工具：conference_send 发消息 / conference_wait 收消息 / conference_status 看状态 / conference_public 读公开池（本会已开启公开池；多阶段并行时读公开池要带 stageId）。']
-        : ['- 会议工具：conference_send 发消息（本会未开启公开池：只能用 private 并明确指定接收方，不允许 public）/ conference_wait 收消息 / conference_status 看状态；conference_public 不可用。']),
-      '- 用户沟通：需要用户回答、确认或授权时，优先使用 ask_user_question 工具；需要给用户留言或提交待阅（不要求马上回答）时，用 conference_send 的 to:"user"（进入用户待阅，会在鲸鱼娘大会面板顶部醒目提示，用户可答复或已知悉）。不要只在普通回复正文里向用户提问或等待用户切屏。',
-      ...(stage.hostSessionId
-        ? ['- 主持人收尾：当本阶段目标已达成或需要结束时，由本阶段主持人调用 conference_complete 提交阶段结果与阶段纪要（result 默认 completed，可选 partial/abandoned/failed/blocked；summary 必填且非空，partial 还必须填 partialReason：目标未全达成但有可交接的部分成果就用 partial，并在 partialReason 写清还差什么/为什么/下游需注意什么；不要用 completed 掩盖已知缺口，也不要把有部分成果的直接判 abandoned/failed）。completed/partial 会把阶段标为 COMPLETED，并自动开启下游阶段或自动完成大会收尾；abandoned/failed/blocked 会把阶段标为 STOPPED，大会自动暂停等待用户处理。只有本阶段主持人可调用；其他成员不要调用。']
-        : ['- 本阶段没有主持人：阶段收尾与阶段纪要将由用户在 UI 填写；成员不要调用 conference_complete。']),
-      '- 收到 conference_wait 的“暂无新消息”就结束本轮，不要连着重复调用；有新消息时插件会用新的 turn 叫醒你。',
-    ].join('\n')
     const results = []
-    for (const mem of stage.members) {
+    const perStageResults = new Map(list.map((p) => [p.stage.id, []]))
+    const pushResult = (p, res) => {
+      results.push(res)
+      const arr = perStageResults.get(p.stage.id)
+      if (arr) arr.push(res)
+    }
+    for (const [sid, rawItems] of groups) {
+      const items = rawItems.filter((it) => it.p.live && it.p.live())
+      if (!items.length) continue
+      const isSharedHost = (hostStageCount.get(sid) || 0) >= 2
+      const includeSummary = !(isSharedHost && m.summarySent[sid])
+      const blocks = []
+      if (includeSummary) blocks.push(buildConferenceSummaryLines(m).join('\n'))
+      else blocks.push('【鲸鱼娘大会 · 阶段开始】\n本会开场 Summary 同前条（内容不变，不再重复）；以下是本阶段 Agenda。')
+      for (const it of items) {
+        const agendaText = buildStageAgendaLines(m, it.p.stage).join('\n') + (it.mem.proxy ? '\n' + proxyInstruction(m, it.p.stage, it.mem) : '')
+        blocks.push(agendaText)
+      }
+      const text = items.length === 1 ? blocks.join('\n\n') : blocks.join('\n\n────────\n\n')
       try {
-        const a = agentsBySid.get(mem.sessionId) || await ensureAgent(mem.sessionId)
-        if (!live()) return []
-        const text = baseText + (mem.proxy ? '\n' + proxyInstruction(m, stage, mem) : '')
+        const a = items[0].p.agentsBySid.get(sid) || await ensureAgent(sid)
+        if (!items.every((it) => it.p.live && it.p.live())) continue
         a.steer(msgText(text))
-        results.push({ stageId: stage.id, sessionId: mem.sessionId, sent: true, mode: mem.mode || '', proxy: !!mem.proxy })
+        for (const it of items) {
+          const res = { stageId: it.p.stage.id, sessionId: sid, sent: true, mode: it.mem.mode || '', proxy: !!it.mem.proxy }
+          pushResult(it.p, res)
+        }
+        if (isSharedHost && includeSummary) m.summarySent[sid] = Date.now()
       } catch (e) {
-        results.push({ stageId: stage.id, sessionId: mem.sessionId, sent: false, error: String(e?.message || e) })
+        for (const it of items) {
+          const res = { stageId: it.p.stage.id, sessionId: sid, sent: false, error: String(e?.message || e) }
+          pushResult(it.p, res)
+        }
       }
     }
-    if (!live()) return []
-    stage.announcedNonce = myNonce
-    log(m, { type: 'stage-start', stageId: stage.id, nonce: stage.nonce, attempt: stage.attempts })
-    log(m, { type: 'stage-announcement', stageId: stage.id, results })
+    for (const p of list) {
+      if (!p.live || !p.live()) continue
+      p.stage.announcedNonce = p.nonce
+      log(m, { type: 'stage-start', stageId: p.stage.id, nonce: p.stage.nonce, attempt: p.stage.attempts })
+      log(m, { type: 'stage-announcement', stageId: p.stage.id, results: perStageResults.get(p.stage.id) || [] })
+    }
     saveState(m)
     return results
+  }
+
+  // Single-stage entry point (initial roots / resume / recovery / reload all use this too).
+  async function startStage(m, stage) {
+    const prepared = await prepareStage(m, stage)
+    if (!prepared) return []
+    return await announcePreparedStages(m, [prepared])
   }
 
   async function completeStageCore(m, st, { result, summary, partialReason, via }) {
@@ -1581,15 +1724,20 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
   async function advanceMeeting(m) {
     const gen = m.generation || 0
     const started = []
+    const prepared = []
     for (const st of m.stages) {
       if (m.state !== 'ACTIVE' || (m.generation || 0) !== gen) break
       if (st.state !== 'NOT_STARTED') continue
       const preds = predecessors(m, st.id)
       if (preds.every((p) => doneForGating(p))) {
-        await startStage(m, st)
+        const p = await prepareStage(m, st)
         if (m.state !== 'ACTIVE' || (m.generation || 0) !== gen) break
+        if (p) prepared.push(p)
         started.push(st.id)
       }
+    }
+    if (prepared.length && m.state === 'ACTIVE' && (m.generation || 0) === gen) {
+      await announcePreparedStages(m, prepared)
     }
     if (m.state !== 'ACTIVE' || (m.generation || 0) !== gen) return started
     const pending = m.stages.some((s) => s.state === 'ACTIVE' || s.state === 'NOT_STARTED' || s.state === 'STOPPED')
@@ -2065,6 +2213,12 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
             }
             if (seen !== stages.length) return send(400, { ok: false, error: '阶段依赖成环，拒绝创建' })
           }
+          // V1.4 / TC-44: validate parallel-stage membership before any session/lock side effects.
+          {
+            let parallelConflicts = []
+            try { parallelConflicts = findParallelMemberConflicts(stages, edges) } catch (e) { return send(400, { ok: false, error: String(e?.message || e) }) }
+            if (parallelConflicts.length) return send(400, { ok: false, error: formatParallelConflictError(parallelConflicts), conflicts: parallelConflicts })
+          }
           const allIds = [...new Set(stages.flatMap((s) => s.members.map((x) => x.sessionId)))]
           const titles = {}
           for (const sid of allIds) {
@@ -2096,6 +2250,7 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
         enable_public_pool: poolOn, enable_public_pool_reminder: reminderOn, publicReminderIntervalMs,
         last_seen_public_message_id: {}, publicReminderPos: {},
         messages: {}, interjectState: {}, proxySeen: {}, publicSeenByStage: {},
+        summarySent: {},
         stages, edges, titles, inbox: {}, publicPool: [], userInbox: [], transcript: [], generation: 0,
       }
       for (const sid of allIds) { if (!S.locks.has(sid)) S.locks.set(sid, m.id) }
@@ -2112,6 +2267,12 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
           if (!m) return send(400, { ok: false, error: 'no meeting' })
           if (m.state === 'PAUSED' && m.pauseReason === 'lock_conflict') return send(400, { ok: false, error: 'state=PAUSED(lock_conflict)：正在等待被占用的会话锁，轮到时自动开始' })
           if (m.state !== 'DRAFT') return send(400, { ok: false, error: 'state=' + m.state })
+          // Defensive re-check for restored legacy drafts that may bypass current create validation.
+          {
+            let parallelConflicts = []
+            try { parallelConflicts = findParallelMemberConflicts(m.stages || [], m.edges || [], m.titles || {}) } catch (e) { return send(400, { ok: false, error: String(e?.message || e) }) }
+            if (parallelConflicts.length) return send(400, { ok: false, error: formatParallelConflictError(parallelConflicts), conflicts: parallelConflicts })
+          }
           const results = await beginMeeting(m)
           return send(200, { ok: true, meeting: meetingView(m), results })
         }

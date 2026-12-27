@@ -1,16 +1,23 @@
 # 更新日志
 
+## 0.1.3 — 2026-12-27
+
+- 明确阶段层级与并行成员规则：根阶段为第 1 层，其它阶段为 `1 + max(直接前驱层级)`；同层并行阶段只允许同一主持人共用（同一会话须在涉及的该层所有阶段中均为该阶段主持人）；普通成员不得在同层并行阶段重复（含主持人兼任与普通成员混用的同层重叠）；不同层级可复用同一成员；服务端 `create` 与启动 DRAFT 时硬校验，错误写清层级、涉及阶段与成员。
+- 新建/编辑大会 UI 按 DAG 实时计算层级：阶段卡片显示层级标签，成员选择提示同层并行冲突，阶段保存、创建/启动时拦截并定位冲突，改主持人/删冲突后实时解除；冲突详情与服务端校验同口径。
+- 公告拆分与合并：抽出 Conference Summary（会议级固定内容）与 Stage Agenda（本阶段内容、stageId、nonce、前驱纪要、proxy 说明）；同一主持人在同场大会主持多个阶段时 Summary 最多完整发送一次；同批启动合并为一条消息（一份 Summary + 多段各自 Stage Agenda）；同层后续追加启动只补该阶段 Agenda；普通成员与不同层级各自按阶段公告，阶段收尾顺序、proxy 行为与跨大会独占锁不变。
+- 检查点新增 `summarySent` 轻量标记（旧状态缺字段按未发送处理），用于恢复后避免共用主持人的 Summary 重复；已公告阶段不重复公告的既有恢复行为保持。
+- 新增 `tests/parallel-rules.mjs` 覆盖层级计算、同层普通成员重复/主持+普通成员混用拒绝、同层共用主持人允许且 Summary 只一次、同层后续补 Agenda、不同层级复用、按 stageId 路由等；原有 8 套测试全部通过。
+- 文档：README 补充阶段层级、并行成员规则与共用主持人公告说明；RELEASE_NOTES 汇总 0.1.3/0.1.2/0.1.1/0.1.0 简述；公开文档净化。
+
 ## 0.1.2 — 2026-12-26
 
 - 公开池开启时，`conference_send` 的 `to:"all"` 不填 `visibility` 默认 `public`；指定具体会话默认 `private`，仅用于单独确认；显式 `visibility` 仍可覆盖。
 - 公开可见消息直接投递直接收件人（进收件箱 + 正常门铃 + `conference_wait` 直接取到；忙碌时排队、turn 结束继续送达），同时写入公开池共享；直接收件人与发送者自动标记已处理，不重复出现在其公开池 `unread`、不重复收公开池提醒；非直接收件人才收提醒。
 - 公开池提醒与 `unread` 共用 `last_seen` 游标；新 public 消息立即触发软 steer 提醒（标准成员只报条数、不附正文；proxy 非直接收件人推公开池正文摘要）；软提醒送达前刷新条数，已读过期提醒自动丢弃；`conference_public` 读取旧线程/范围不再把提醒游标推到池尾。
-- 忙/闲识别按宿主真实会话状态：主持人长 turn 运行中或等待授权/输入时不发闲置“请活跃起来”提醒，turn 结束才计闲置；门铃延后/重放、公开提醒立即投递、插话均用 `sessionController.state` 刷新忙闲（查不到回退 `S.busy`）；插话要求目标确实在运行 turn。不新增待办看板。
+- 忙/闲识别按宿主真实会话状态：主持人长 turn 运行中或等待授权/输入时不发闲置“请活跃起来”提醒，turn 结束才计闲置；门铃延后/重放、公开提醒立即投递、插话均用 `sessionController.state` 刷新忙闲（查不到回退 `S.busy`）；插话要求目标确实在运行 turn。
 - `conference_complete` 的 `partial` 语义补清：目标未全达成但有可交接部分成果用 partial 且必须填 partialReason（差什么/为什么/下游注意什么），阶段 COMPLETED 并推进下游不暂停；completed 仅用于全部达成并已验证；abandoned/failed/blocked 才暂停。工具描述、Agenda 提示、proxy 说明与 README 同步。
 - 三个特殊模式（minimal / ptc / chat）proxy 补齐：保留既有无工具回传区块采集/校验/代发/回执/去重，新增直接收件人消息内容注入（【鲸鱼娘大会·会议消息】，不要求 conference_wait）与公开池内容摘要推送（【鲸鱼娘大会·公开池摘要】，非直接收件人 proxy 成员）并推进其未读游标；proxy 插话与 chat 主持人 proxy 收尾验证通过。
 - 新增/更新测试：`tests/public-delivery.mjs`、`tests/public-steer.mjs`、`tests/proxy-modes.mjs`（minimal/ptc/chat 完整大会，含 chat 主持人收尾）、`tests/activity-accuracy.mjs`；原有 core-meeting/lock-fifo/recovery-restart/stage-notices 保持通过，共 8 套全过。
-- 未加入待办看板与引用/回复功能。
-
 ## 0.1.1 — 2026-12-26
 
 - 用户沟通规范：默认规范新增第 5 条——需要用户回答、确认或授权时优先使用 `ask_user_question`；需要给用户留言/提交待阅时使用 `conference_send` 的 `to:"user"`；阶段 Summary、默认规范与 `conference_send` 工具说明均明确提醒，不要只在普通回复正文提问或等待用户切屏。
