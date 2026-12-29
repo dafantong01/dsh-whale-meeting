@@ -3,7 +3,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const { useState, useEffect, useRef } = React
+    const { useState, useEffect, useRef, useMemo } = React
 
     const MODE_LABEL = { standard: '标准', minimal: '极简', ptc: 'PTC', chat: '聊天', cordis: '创造' }
     const MODE_CAP = {
@@ -282,6 +282,7 @@ window.__ModuleLoader__.load({
         },
         async retryRecovery(meetingId) { return await act('retry_recovery', { meeting: meetingId }) },
         async deleteTranscripts(ids) { return await act('delete_transcripts', { ids: ids }) },
+        async deleteMeetings(ids) { return await act('delete_meetings', { ids: ids }) },
       }
       return api
     }
@@ -337,7 +338,370 @@ window.__ModuleLoader__.load({
 
     const FLOW_CARD_W = 232
     const FLOW_CARD_H = 118
+    const FLOW_PORT_SIZE = 7
+    const FLOW_ROUTE_RADIUS = 12
+    const FLOW_ROUTE_MIN_GAP = 30
+    const FLOW_ROUTE_PORT_PAD = 14
+    const FLOW_ROUTE_LANE_PAD = 10
 
+    // Orthogonal polyline with rounded corners (SVG Q at every real turn).
+    function roundedOrthogonalPath(points, radius) {
+      const pts = []
+      for (const p of points || []) {
+        if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) continue
+        const last = pts[pts.length - 1]
+        if (!last || Math.abs(last.x - p.x) > 0.01 || Math.abs(last.y - p.y) > 0.01) pts.push({ x: p.x, y: p.y })
+      }
+      if (!pts.length) return ''
+      if (pts.length === 1) return 'M ' + pts[0].x.toFixed(2) + ' ' + pts[0].y.toFixed(2)
+      const clean = []
+      for (let i = 0; i < pts.length; i++) {
+        const p = pts[i]
+        const prev = clean[clean.length - 1]
+        const next = pts[i + 1]
+        if (prev && next) {
+          const sameX = Math.abs(prev.x - p.x) < 0.01 && Math.abs(p.x - next.x) < 0.01
+          const sameY = Math.abs(prev.y - p.y) < 0.01 && Math.abs(p.y - next.y) < 0.01
+          if (sameX || sameY) continue
+        }
+        clean.push(p)
+      }
+      let d = 'M ' + clean[0].x.toFixed(2) + ' ' + clean[0].y.toFixed(2)
+      for (let i = 1; i < clean.length - 1; i++) {
+        const prev = clean[i - 1], cur = clean[i], next = clean[i + 1]
+        const lenPrev = Math.hypot(prev.x - cur.x, prev.y - cur.y)
+        const lenNext = Math.hypot(next.x - cur.x, next.y - cur.y)
+        const r = Math.min(radius == null ? FLOW_ROUTE_RADIUS : radius, lenPrev / 2, lenNext / 2)
+        if (r < 0.5) { d += ' L ' + cur.x.toFixed(2) + ' ' + cur.y.toFixed(2); continue }
+        const ux = (prev.x - cur.x) / lenPrev, uy = (prev.y - cur.y) / lenPrev
+        const vx = (next.x - cur.x) / lenNext, vy = (next.y - cur.y) / lenNext
+        d += ' L ' + (cur.x + ux * r).toFixed(2) + ' ' + (cur.y + uy * r).toFixed(2)
+        d += ' Q ' + cur.x.toFixed(2) + ' ' + cur.y.toFixed(2) + ' ' + (cur.x + vx * r).toFixed(2) + ' ' + (cur.y + vy * r).toFixed(2)
+      }
+      const last = clean[clean.length - 1]
+      d += ' L ' + last.x.toFixed(2) + ' ' + last.y.toFixed(2)
+      return d
+    }
+
+    // Orthogonal obstacle-avoiding router (inspired by drawio/libavoid wiring, implemented locally):
+    // spreads each node-side's ports, then runs a bounded A* on a sparse orthogonal grid built from
+    // inflated card obstacles and escape lanes. Parallel edges get overlap penalties; corners are rounded.
+    function routeFlowEdges(nodes, edges, options) {
+      const opts = options || {}
+      const radius = opts.radius == null ? FLOW_ROUTE_RADIUS : opts.radius
+      const minGap = opts.minGap == null ? FLOW_ROUTE_MIN_GAP : opts.minGap
+      const portPad = opts.portPad == null ? FLOW_ROUTE_PORT_PAD : opts.portPad
+      const layered = !!opts.layered
+      const margin = opts.margin == null ? Math.min(10, Math.max(4, (minGap - 4) / 2)) : opts.margin
+      const baseStub = opts.stub == null ? margin + 4 : opts.stub
+      const bendCost = opts.bendCost == null ? 24 : opts.bendCost
+      const overlapCost = opts.overlapCost == null ? 140 : opts.overlapCost
+      const rawNodes = Array.isArray(nodes) ? nodes.filter((n) => n && n.id != null && Number.isFinite(n.x) && Number.isFinite(n.y) && Number.isFinite(n.w) && Number.isFinite(n.h)) : []
+      const rawEdges = Array.isArray(edges) ? edges : []
+      // Stage keys are numeric in the real new-meeting UI while run-view ids are strings: normalize once.
+      const byId = new Map(rawNodes.map((n) => [String(n.id), n]))
+      const obstacles = rawNodes.map((n) => ({ x: n.x - margin, y: n.y - margin, w: n.w + 2 * margin, h: n.h + 2 * margin }))
+      const pointInRect = (p, r) => p.x > r.x + 0.01 && p.x < r.x + r.w - 0.01 && p.y > r.y + 0.01 && p.y < r.y + r.h - 0.01
+      // A segment is blocked only when it enters an inflated obstacle's interior; boundary travel is allowed.
+      const segmentBlocked = (p, q, ignoreIds) => {
+        const minX = Math.min(p.x, q.x), maxX = Math.max(p.x, q.x), minY = Math.min(p.y, q.y), maxY = Math.max(p.y, q.y)
+        const horiz = Math.abs(p.y - q.y) < 0.01, vert = Math.abs(p.x - q.x) < 0.01
+        if (!horiz && !vert) return true
+        for (let i = 0; i < rawNodes.length; i++) {
+          const n = rawNodes[i]
+          if (ignoreIds && ignoreIds.has(n.id)) continue
+          const r = obstacles[i]
+          if (horiz) {
+            if (p.y > r.y + 0.01 && p.y < r.y + r.h - 0.01 && maxX > r.x + 0.01 && minX < r.x + r.w - 0.01) return true
+          } else if (p.x > r.x + 0.01 && p.x < r.x + r.w - 0.01 && maxY > r.y + 0.01 && minY < r.y + r.h - 0.01) return true
+        }
+        return false
+      }
+      const dedupeSorted = (arr) => Array.from(new Set(arr.map((v) => +Number(v).toFixed(3)))).filter(Number.isFinite).sort((a, b) => a - b)
+      const expandCoords = (arr) => {
+        const u = dedupeSorted(arr)
+        const extra = []
+        for (let i = 0; i < u.length - 1; i++) {
+          const g = u[i + 1] - u[i]
+          if (g > 12) extra.push((u[i] + u[i + 1]) / 2)
+        }
+        return dedupeSorted(u.concat(extra))
+      }
+      const sideEscape = (node, side, port, stub) => {
+        if (side === 'left') return { x: node.x - stub, y: port.y }
+        if (side === 'right') return { x: node.x + node.w + stub, y: port.y }
+        if (side === 'top') return { x: port.x, y: node.y - stub }
+        return { x: port.x, y: node.y + node.h + stub }
+      }
+
+      const items = []
+      for (let i = 0; i < rawEdges.length; i++) {
+        const e = rawEdges[i]
+        if (!e) continue
+        const a = byId.get(String(e.from)), b = byId.get(String(e.to))
+        if (!a || !b) continue
+        const dx = (b.x + b.w / 2) - (a.x + a.w / 2)
+        const dy = (b.y + b.h / 2) - (a.y + a.h / 2)
+        const canRight = b.x - (a.x + a.w) >= minGap
+        const canLeft = a.x - (b.x + b.w) >= minGap
+        const canDown = b.y - (a.y + a.h) >= minGap
+        const canUp = a.y - (b.y + b.h) >= minGap
+        let axis = 'h', fromSide = 'right', toSide = 'left', mode = 'standard'
+        if (layered) {
+          if (dx >= 0 && canRight) { axis = 'h'; fromSide = 'right'; toSide = 'left' }
+          else if (dx < 0 && canLeft) { axis = 'h'; fromSide = 'left'; toSide = 'right' }
+          else if (dy >= 0 && canDown) { axis = 'v'; fromSide = 'bottom'; toSide = 'top' }
+          else if (dy < 0 && canUp) { axis = 'v'; fromSide = 'top'; toSide = 'bottom' }
+          else { mode = 'external'; axis = dx >= 0 ? 'h' : 'h'; fromSide = dx >= 0 ? 'right' : 'left'; toSide = fromSide }
+        } else if (Math.abs(dx) >= Math.abs(dy)) {
+          if (dx >= 0 && canRight) { axis = 'h'; fromSide = 'right'; toSide = 'left' }
+          else if (dx < 0 && canLeft) { axis = 'h'; fromSide = 'left'; toSide = 'right' }
+          else if (dy >= 0 && canDown) { axis = 'v'; fromSide = 'bottom'; toSide = 'top' }
+          else if (dy < 0 && canUp) { axis = 'v'; fromSide = 'top'; toSide = 'bottom' }
+          else if (canRight) { axis = 'h'; fromSide = 'right'; toSide = 'left' }
+          else if (canLeft) { axis = 'h'; fromSide = 'left'; toSide = 'right' }
+          else if (canDown) { axis = 'v'; fromSide = 'bottom'; toSide = 'top' }
+          else if (canUp) { axis = 'v'; fromSide = 'top'; toSide = 'bottom' }
+          else { mode = 'external'; fromSide = dx >= 0 ? 'right' : 'left'; toSide = fromSide }
+        } else {
+          if (dy >= 0 && canDown) { axis = 'v'; fromSide = 'bottom'; toSide = 'top' }
+          else if (dy < 0 && canUp) { axis = 'v'; fromSide = 'top'; toSide = 'bottom' }
+          else if (dx >= 0 && canRight) { axis = 'h'; fromSide = 'right'; toSide = 'left' }
+          else if (dx < 0 && canLeft) { axis = 'h'; fromSide = 'left'; toSide = 'right' }
+          else if (canDown) { axis = 'v'; fromSide = 'bottom'; toSide = 'top' }
+          else if (canUp) { axis = 'v'; fromSide = 'top'; toSide = 'bottom' }
+          else if (canRight) { axis = 'h'; fromSide = 'right'; toSide = 'left' }
+          else if (canLeft) { axis = 'h'; fromSide = 'left'; toSide = 'right' }
+          else { mode = 'external'; axis = 'v'; fromSide = dy >= 0 ? 'bottom' : 'top'; toSide = fromSide }
+        }
+        items.push({ index: i, edge: e, a, b, axis, fromSide, toSide, mode, key: e.from + '->' + e.to + '|' + i })
+      }
+
+      // Distribute ports along each used side (single edge keeps the center slot, matching the card dot).
+      const portPos = new Map()
+      // Incoming and outgoing connections share the same side-slot pool, so a port never has two
+      // edges leaving/arriving from the exact same point (which would overlap along the stub).
+      const assignPorts = () => {
+        const groups = new Map()
+        for (const it of items) {
+          for (const end of ['s', 'e']) {
+            const isStart = end === 's'
+            const node = isStart ? it.a : it.b
+            const side = isStart ? it.fromSide : it.toSide
+            const k = node.id + '|' + side
+            if (!groups.has(k)) groups.set(k, [])
+            groups.get(k).push({ it, isStart, other: isStart ? it.b : it.a })
+          }
+        }
+        for (const [k, list] of groups) {
+          const sep = k.lastIndexOf('|')
+          const node = byId.get(k.slice(0, sep)), side = k.slice(sep + 1)
+          const verticalSide = side === 'left' || side === 'right'
+          const sorted = list.slice().sort((u, v) => {
+            const nu = u.other, nv = v.other
+            const cu = verticalSide ? nu.y + nu.h / 2 : nu.x + nu.w / 2
+            const cv = verticalSide ? nv.y + nv.h / 2 : nv.x + nv.w / 2
+            return cu - cv || u.it.key.localeCompare(v.it.key) || (u.isStart ? -1 : 1)
+          })
+          const span = verticalSide ? node.h : node.w
+          const pad = Math.min(portPad, span / 4)
+          sorted.forEach((entry, idx) => {
+            const pos = pad + (idx + 1) * (span - 2 * pad) / (sorted.length + 1)
+            const pt = verticalSide
+              ? { x: side === 'left' ? node.x : node.x + node.w, y: node.y + pos }
+              : { x: node.x + pos, y: side === 'top' ? node.y : node.y + node.h }
+            portPos.set(entry.it.key + (entry.isStart ? '|s' : '|e'), pt)
+          })
+        }
+      }
+      assignPorts()
+
+      // Base grid coordinates from inflated obstacle edges, centers and the gaps between them.
+      const xsBase = [], ysBase = []
+      if (rawNodes.length) {
+        const minX = Math.min(...rawNodes.map((n) => n.x)), maxX = Math.max(...rawNodes.map((n) => n.x + n.w))
+        const minY = Math.min(...rawNodes.map((n) => n.y)), maxY = Math.max(...rawNodes.map((n) => n.y + n.h))
+        xsBase.push(minX - 32, maxX + 32)
+        ysBase.push(minY - 32, maxY + 32)
+        for (let i = 0; i < rawNodes.length; i++) {
+          const n = rawNodes[i], r = obstacles[i]
+          xsBase.push(r.x, r.x + r.w, n.x + n.w / 2)
+          ysBase.push(r.y, r.y + r.h, n.y + n.h / 2)
+        }
+      }
+      const baseXs = expandCoords(xsBase), baseYs = expandCoords(ysBase)
+      const occupied = [] // { horiz, coord, min, max } segments already used by earlier routed edges
+      const overlapCount = (a, b) => {
+        const horiz = Math.abs(a.y - b.y) < 0.01
+        if (!horiz && Math.abs(a.x - b.x) > 0.01) return 0
+        let n = 0
+        const coord = horiz ? a.y : a.x
+        const lo = horiz ? Math.min(a.x, b.x) : Math.min(a.y, b.y)
+        const hi = horiz ? Math.max(a.x, b.x) : Math.max(a.y, b.y)
+        for (const s of occupied) {
+          if (s.horiz !== horiz || Math.abs(s.coord - coord) > 0.75) continue
+          if (Math.min(hi, s.max) - Math.max(lo, s.min) > 0.5) n++
+        }
+        return n
+      }
+      const remember = (pts) => {
+        for (let i = 1; i < pts.length; i++) {
+          const a = pts[i - 1], b = pts[i]
+          if (Math.abs(a.x - b.x) < 0.01 && Math.abs(a.y - b.y) < 0.01) continue
+          const horiz = Math.abs(a.y - b.y) < 0.01
+          occupied.push(horiz
+            ? { horiz: true, coord: a.y, min: Math.min(a.x, b.x), max: Math.max(a.x, b.x) }
+            : { horiz: false, coord: a.x, min: Math.min(a.y, b.y), max: Math.max(a.y, b.y) })
+        }
+      }
+      const gridRoute = (it) => {
+        const esc1 = it.esc1, esc2 = it.esc2
+        if (!esc1 || !esc2) return null
+        const xs = dedupeSorted(baseXs.concat([esc1.x, esc2.x]))
+        const ys = dedupeSorted(baseYs.concat([esc1.y, esc2.y]))
+        const nxs = xs.length, nys = ys.length
+        if (nxs < 2 || nys < 2 || nxs * nys > 7000) return null
+        const findIdx = (arr, v) => { for (let i = 0; i < arr.length; i++) if (Math.abs(arr[i] - v) < 0.01) return i; return -1 }
+        const sx = findIdx(xs, esc1.x), sy = findIdx(ys, esc1.y), tx = findIdx(xs, esc2.x), ty = findIdx(ys, esc2.y)
+        if (sx < 0 || sy < 0 || tx < 0 || ty < 0) return null
+        const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]]
+        const startKey = sx + ',' + sy + ',4'
+        const goalKey = tx + ',' + ty + ',*'
+        const gScore = new Map([[startKey, 0]])
+        const prev = new Map()
+        const heap = []
+        const push = (f, key) => {
+          let i = heap.length
+          heap.push({ f, key })
+          while (i > 0) {
+            const p = (i - 1) >> 1
+            if (heap[p].f <= heap[i].f) break
+            const t = heap[p]; heap[p] = heap[i]; heap[i] = t; i = p
+          }
+        }
+        const pop = () => {
+          const top = heap[0], last = heap.pop()
+          if (heap.length) {
+            heap[0] = last
+            let i = 0
+            for (;;) {
+              const l = i * 2 + 1, r = l + 1
+              let m = i
+              if (l < heap.length && heap[l].f < heap[m].f) m = l
+              if (r < heap.length && heap[r].f < heap[m].f) m = r
+              if (m === i) break
+              const t = heap[m]; heap[m] = heap[i]; heap[i] = t; i = m
+            }
+          }
+          return top
+        }
+        const h = (ix, iy) => Math.abs(xs[ix] - esc2.x) + Math.abs(ys[iy] - esc2.y)
+        push(h(sx, sy), startKey)
+        const alive = new Map([[startKey, { ix: sx, iy: sy, dir: 4 }]])
+        let goal = null, expansions = 0
+        while (heap.length && expansions < 14000) {
+          const cur = pop()
+          if (!cur) break
+          const st = alive.get(cur.key)
+          if (!st) continue
+          if (st.ix === tx && st.iy === ty) { goal = cur.key; break }
+          expansions++
+          const cg = gScore.get(cur.key)
+          for (let d = 0; d < 4; d++) {
+            const nx = st.ix + dirs[d][0], ny = st.iy + dirs[d][1]
+            if (nx < 0 || ny < 0 || nx >= nxs || ny >= nys) continue
+            const fromPt = { x: xs[st.ix], y: ys[st.iy] }, toPt = { x: xs[nx], y: ys[ny] }
+            if (segmentBlocked(fromPt, toPt, null)) continue
+            const step = Math.abs(toPt.x - fromPt.x) + Math.abs(toPt.y - fromPt.y)
+            if (step < 0.001) continue
+            const turn = st.dir !== 4 && st.dir !== d ? bendCost : 0
+            const overlap = overlapCount(fromPt, toPt)
+            const ng = cg + step + turn + overlap * overlapCost
+            const nkey = nx + ',' + ny + ',' + d
+            if (ng + 0.001 >= (gScore.get(nkey) == null ? Infinity : gScore.get(nkey))) continue
+            gScore.set(nkey, ng)
+            alive.set(nkey, { ix: nx, iy: ny, dir: d })
+            prev.set(nkey, cur.key)
+            push(ng + h(nx, ny), nkey)
+          }
+        }
+        if (!goal) return null
+        const chain = []
+        let k = goal
+        while (k) {
+          const st = alive.get(k)
+          if (!st) return null
+          chain.unshift({ x: xs[st.ix], y: ys[st.iy] })
+          k = prev.get(k)
+        }
+        const points = [{ x: it.p1.x, y: it.p1.y }].concat(chain, [{ x: it.p2.x, y: it.p2.y }])
+        return points
+      }
+
+      let fallbackCount = 0
+      const fallbackPoints = (it) => {
+        const dx = (it.b.x + it.b.w / 2) - (it.a.x + it.a.w / 2)
+        const dy = (it.b.y + it.b.h / 2) - (it.a.y + it.a.h / 2)
+        const horizontal = it.mode === 'external' ? it.axis === 'h' : Math.abs(dx) >= Math.abs(dy)
+        const dir = horizontal ? (dx >= 0 ? 1 : -1) : (dy >= 0 ? 1 : -1)
+        if (horizontal) {
+          const right = dir > 0
+          const x1 = right ? it.a.x + it.a.w : it.a.x
+          const x2 = right ? it.b.x + it.b.w : it.b.x
+          const y1 = it.a.y + it.a.h / 2, y2 = it.b.y + it.b.h / 2
+          const outer = right ? Math.max(it.a.x + it.a.w, it.b.x + it.b.w) : Math.min(it.a.x, it.b.x)
+          const lane = outer + dir * (24 + fallbackCount++ * 10)
+          return [{ x: x1, y: y1 }, { x: lane, y: y1 }, { x: lane, y: y2 }, { x: x2, y: y2 }]
+        }
+        const down = dir > 0
+        const x1 = it.a.x + it.a.w / 2, x2 = it.b.x + it.b.w / 2
+        const y1 = down ? it.a.y + it.a.h : it.a.y
+        const y2 = down ? it.b.y + it.b.h : it.b.y
+        const outer = down ? Math.max(it.a.y + it.a.h, it.b.y + it.b.h) : Math.min(it.a.y, it.b.y)
+        const lane = outer + dir * (24 + fallbackCount++ * 10)
+        return [{ x: x1, y: y1 }, { x: x1, y: lane }, { x: x2, y: lane }, { x: x2, y: y2 }]
+      }
+
+      const out = new Array(rawEdges.length).fill(null)
+      const stubCandidates = [baseStub, Math.max(5, Math.round(baseStub / 2)), 4].filter((v, i, a) => a.indexOf(v) === i)
+      for (const it of items) {
+        try {
+          it.p1 = portPos.get(it.key + '|s')
+          it.p2 = portPos.get(it.key + '|e')
+          if (!it.p1 || !it.p2) continue
+          let pts = null
+          if (it.mode !== 'external') {
+            for (const st of stubCandidates) {
+              const esc1 = sideEscape(it.a, it.fromSide, it.p1, st)
+              const esc2 = sideEscape(it.b, it.toSide, it.p2, st)
+              if (rawNodes.some((n, i) => n.id !== it.a.id && pointInRect(esc1, obstacles[i]))) continue
+              if (rawNodes.some((n, i) => n.id !== it.b.id && pointInRect(esc2, obstacles[i]))) continue
+              if (segmentBlocked(it.p1, esc1, new Set([it.a.id])) || segmentBlocked(it.p2, esc2, new Set([it.b.id]))) continue
+              it.esc1 = esc1; it.esc2 = esc2
+              break
+            }
+            if (it.esc1 && it.esc2) pts = gridRoute(it)
+          }
+          if (!pts || pts.length < 2) pts = fallbackPoints(it)
+          remember(pts)
+          out[it.index] = {
+            d: roundedOrthogonalPath(pts, radius),
+            points: pts,
+            axis: it.axis,
+            fromSide: it.fromSide,
+            toSide: it.toSide,
+            mode: it.mode,
+            lane: pts.length > 1 ? (it.axis === 'h' ? pts[1].x : pts[1].y) : 0,
+          }
+        } catch (e) {
+          try {
+            const pts = fallbackPoints(it)
+            out[it.index] = { d: roundedOrthogonalPath(pts, radius), points: pts, axis: it.axis, fromSide: it.fromSide, toSide: it.toSide, mode: 'fallback', lane: 0 }
+          } catch (e2) { out[it.index] = null }
+        }
+      }
+      return out
+    }
     // Excel 筛选式的成员下拉多选：紧凑触发按钮 + 悬浮下拉（搜索 / 全选当前结果 / 清空 / 勾选列表），不撑开页面布局。
     function MemberMultiSelect(props) {
       const candidates = props.candidates || []
@@ -581,21 +945,19 @@ window.__ModuleLoader__.load({
         setPos((prev) => { const n = Object.assign({}, prev); delete n[st.key]; return n })
         setMsg('已删除阶段「' + (st.name || '未命名') + '」及其相连的连线。')
       }
-      const anchor = (a, b) => {
-        const ax = a.x + FLOW_CARD_W / 2, ay = a.y + FLOW_CARD_H / 2
-        const bx = b.x + FLOW_CARD_W / 2, by = b.y + FLOW_CARD_H / 2
-        if (Math.abs(bx - ax) >= Math.abs(by - ay)) {
-          return bx >= ax ? { x1: a.x + FLOW_CARD_W, y1: ay, x2: b.x, y2: by, h: true } : { x1: a.x, y1: ay, x2: b.x + FLOW_CARD_W, y2: by, h: true }
-        }
-        return by >= ay ? { x1: ax, y1: a.y + FLOW_CARD_H, x2: bx, y2: b.y, h: false } : { x1: ax, y1: a.y, x2: bx, y2: b.y + FLOW_CARD_H, h: false }
-      }
-      const curve = (g) => {
-        if (g.h) { const k = (g.x2 >= g.x1 ? 1 : -1) * 64; return 'M ' + g.x1 + ' ' + g.y1 + ' C ' + (g.x1 + k) + ' ' + g.y1 + ', ' + (g.x2 - k) + ' ' + g.y2 + ', ' + g.x2 + ' ' + g.y2 }
-        const k = (g.y2 >= g.y1 ? 1 : -1) * 56
-        return 'M ' + g.x1 + ' ' + g.y1 + ' C ' + g.x1 + ' ' + (g.y1 + k) + ', ' + g.x2 + ' ' + (g.y2 - k) + ', ' + g.x2 + ' ' + g.y2
-      }
-      let maxX = 640, maxY = 360
-      for (const s of stages) { const q = pos[s.key] || { x: 28, y: 28 }; maxX = Math.max(maxX, q.x + FLOW_CARD_W + 30); maxY = Math.max(maxY, q.y + FLOW_CARD_H + 30) }
+      // Routing only depends on card positions / stages / edges — never on the dragging-link cursor.
+      const flowLayout = useMemo(() => {
+        const stageNodes = stages.map((s, i) => {
+          const q = pos[s.key] || { x: 38 + (i % 3) * 270, y: 38 + Math.floor(i / 3) * 156 }
+          return { id: s.key, x: q.x, y: q.y, w: FLOW_CARD_W, h: FLOW_CARD_H }
+        })
+        const stagePos = new Map(stageNodes.map((n) => [n.id, n]))
+        const edgeRoutes = routeFlowEdges(stageNodes, edges)
+        let maxX = 640, maxY = 360
+        for (const n of stageNodes) { maxX = Math.max(maxX, n.x + n.w + 30); maxY = Math.max(maxY, n.y + n.h + 30) }
+        return { stagePos, edgeRoutes, maxX, maxY }
+      }, [stages, edges, pos])
+      const { stagePos, edgeRoutes, maxX, maxY } = flowLayout
 
       const onCanvasMove = (e) => {
         if (pan) {
@@ -607,7 +969,7 @@ window.__ModuleLoader__.load({
           const ny = Math.max(2, drag.origY + (e.clientY - drag.startY) / view.zoom)
           setPos((prev) => Object.assign({}, prev, { [drag.key]: { x: nx, y: ny } }))
         }
-        if (link) { const p = canvasPoint(e); setLink({ from: link.from, x: p.x, y: p.y }) }
+        if (link) { const p = canvasPoint(e); setLink({ from: link.from, side: link.side, sx: link.sx, sy: link.sy, x: p.x, y: p.y }) }
       }
       const onCanvasUp = (e) => {
         if (pan) { setPan(null); return }
@@ -640,11 +1002,12 @@ window.__ModuleLoader__.load({
         const z = Math.max(0.4, Math.min(1.4, Math.min((cw - 50) / Math.max(1, mx - minX), (ch - 50) / Math.max(1, my - minY))))
         setView({ zoom: z, x: (cw - (mx - minX) * z) / 2 - minX * z, y: (ch - (my - minY) * z) / 2 - minY * z })
       }
+      const portHalf = FLOW_PORT_SIZE / 2
       const ports = [
-        { name: 'top', style: { left: FLOW_CARD_W / 2 - 6, top: -6 } },
-        { name: 'right', style: { right: -6, top: FLOW_CARD_H / 2 - 6 } },
-        { name: 'bottom', style: { left: FLOW_CARD_W / 2 - 6, bottom: -6 } },
-        { name: 'left', style: { left: -6, top: FLOW_CARD_H / 2 - 6 } },
+        { name: 'top', style: { left: FLOW_CARD_W / 2 - portHalf, top: -portHalf } },
+        { name: 'right', style: { right: -portHalf, top: FLOW_CARD_H / 2 - portHalf } },
+        { name: 'bottom', style: { left: FLOW_CARD_W / 2 - portHalf, bottom: -portHalf } },
+        { name: 'left', style: { left: -portHalf, top: FLOW_CARD_H / 2 - portHalf } },
       ]
       let levelMap = new Map()
       try { levelMap = computeStageLevelsUi(stages, edges) } catch { /* cycle should be prevented by canvas */ }
@@ -674,17 +1037,16 @@ window.__ModuleLoader__.load({
             h('div', { className: 'wm-flow-canvas', style: { position: 'relative', width: '100%', height: 520, overflow: 'hidden', border: '1px dashed var(--dsw-alias-border-l2)', borderRadius: 10, background: 'var(--dsw-alias-bg-layer-2)', cursor: pan ? 'grabbing' : 'grab' },
               onMouseDown: onCanvasDown, onMouseMove: onCanvasMove, onMouseUp: onCanvasUp, onMouseLeave: () => { setDrag(null); setLink(null); setPan(null) } },
               h('div', { className: 'wm-flow-world', style: { position: 'absolute', left: 0, top: 0, width: maxX, height: maxY, transform: 'translate(' + view.x + 'px,' + view.y + 'px) scale(' + view.zoom + ')', transformOrigin: '0 0' } },
-                h('svg', { width: maxX, height: maxY, style: { position: 'absolute', left: 0, top: 0, pointerEvents: 'none' } },
+                h('svg', { width: maxX, height: maxY, style: { position: 'absolute', left: 0, top: 0, pointerEvents: 'none', zIndex: 2, overflow: 'visible' } },
               h('defs', null, h('marker', { id: 'wm-arrow', viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 6, markerHeight: 6, orient: 'auto-start-reverse' }, h('path', { d: 'M 0 0 L 10 5 L 0 10 z', fill: 'var(--dsw-alias-brand-primary)' }))),
               edges.map((ed, i) => {
-                const a = pos[ed.from], b = pos[ed.to]
-                if (!a || !b) return null
-                const d = curve(anchor(a, b))
-                return h('path', { key: i, d, fill: 'none', stroke: 'var(--dsw-alias-brand-primary)', strokeWidth: 1.3, markerEnd: 'url(#wm-arrow)', style: { pointerEvents: 'stroke', cursor: 'pointer' }, onClick: () => { props.setEdges((prev) => prev.filter((x) => !(x.from === ed.from && x.to === ed.to))); setMsg('已删除连线：' + nm(ed.from) + ' → ' + nm(ed.to)) } })
+                const route = edgeRoutes[i]
+                if (!route) return null
+                return h('path', { key: i, d: route.d, fill: 'none', stroke: 'var(--dsw-alias-brand-primary)', strokeWidth: 1.4, strokeLinejoin: 'round', strokeLinecap: 'round', markerEnd: 'url(#wm-arrow)', style: { pointerEvents: 'stroke', cursor: 'pointer' }, onClick: () => { props.setEdges((prev) => prev.filter((x) => !(x.from === ed.from && x.to === ed.to))); setMsg('已删除连线：' + nm(ed.from) + ' → ' + nm(ed.to)) } })
               }),
-              link && pos[link.from] ? h('line', { x1: pos[link.from].x + FLOW_CARD_W / 2, y1: pos[link.from].y + FLOW_CARD_H / 2, x2: link.x, y2: link.y, stroke: 'var(--dsw-alias-brand-primary)', strokeWidth: 1.3, strokeDasharray: '6 4' }) : null),
+              link && pos[link.from] ? h('line', { x1: link.sx != null ? link.sx : pos[link.from].x + FLOW_CARD_W / 2, y1: link.sy != null ? link.sy : pos[link.from].y + FLOW_CARD_H / 2, x2: link.x, y2: link.y, stroke: 'var(--dsw-alias-brand-primary)', strokeWidth: 1.3, strokeDasharray: '5 4', strokeLinecap: 'round', style: { pointerEvents: 'none' } }) : null),
             stages.map((s, i) => {
-              const q = pos[s.key] || { x: 38 + (i % 3) * 270, y: 38 + Math.floor(i / 3) * 156 }
+              const q = stagePos.get(s.key) || { x: 38 + (i % 3) * 270, y: 38 + Math.floor(i / 3) * 156 }
               const host = s.hostSessionId && s.hostSessionId !== 'none' ? ((candidateOfCache(cands, s.hostSessionId) || {}).title || s.hostSessionId) : '无主持人'
               return h('div', { key: s.key, className: 'wm-flow-card', style: { position: 'absolute', left: q.x, top: q.y, width: FLOW_CARD_W, height: FLOW_CARD_H, boxSizing: 'border-box', background: 'var(--dsw-alias-bg-layer-1)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 10, padding: '8px 10px', cursor: 'move', userSelect: 'none', overflow: 'visible' },
                 onMouseDown: (e) => { if (e.button !== 0) return; setDrag({ key: s.key, startX: e.clientX, startY: e.clientY, origX: q.x, origY: q.y }) },
@@ -697,7 +1059,7 @@ window.__ModuleLoader__.load({
                   h('button', { type: 'button', title: '删除阶段（连同与它相连的线）', onClick: (e) => { e.stopPropagation(); delStage(s) }, onMouseDown: (e) => e.stopPropagation(), style: { border: 'none', background: 'none', cursor: 'pointer', fontSize: 12, padding: 0 } }, '🗑'))),
               h('div', { style: { marginTop: 3, fontSize: 11.5, lineHeight: 1.35, color: 'var(--dsw-alias-label-secondary)', maxHeight: 32, overflow: 'hidden' } }, s.goal || '（未填阶段目标）'),
               h('div', { style: { marginTop: 2, fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, '主持人：' + host + ' · 第 ' + (levelMap.get(s.key) || '?') + ' 层'),
-              ports.map((p) => h('div', { key: p.name, title: '按住拖到另一个阶段上松手即可连线（方向：本阶段 → 目标阶段）', onMouseDown: (e) => { e.stopPropagation(); e.preventDefault(); const pt = canvasPoint(e); setLink({ from: s.key, x: pt.x, y: pt.y }) }, onDoubleClick: (e) => e.stopPropagation(), style: Object.assign({ position: 'absolute', width: 12, height: 12, borderRadius: '50%', background: 'var(--dsw-alias-brand-primary)', border: '2px solid var(--dsw-alias-bg-layer-1)', cursor: 'crosshair', zIndex: 2 }, p.style) }))
+              ports.map((p) => h('div', { key: p.name, title: '按住拖到另一个阶段上松手即可连线（方向：本阶段 → 目标阶段）', onMouseDown: (e) => { e.stopPropagation(); e.preventDefault(); const pt = canvasPoint(e); const sx = p.name === 'left' ? q.x : p.name === 'right' ? q.x + FLOW_CARD_W : q.x + FLOW_CARD_W / 2; const sy = p.name === 'top' ? q.y : p.name === 'bottom' ? q.y + FLOW_CARD_H : q.y + FLOW_CARD_H / 2; setLink({ from: s.key, side: p.name, sx, sy, x: pt.x, y: pt.y }) }, onDoubleClick: (e) => e.stopPropagation(), style: Object.assign({ position: 'absolute', width: FLOW_PORT_SIZE, height: FLOW_PORT_SIZE, borderRadius: '50%', background: 'var(--dsw-alias-brand-primary)', border: '1.5px solid var(--dsw-alias-bg-layer-1)', boxSizing: 'border-box', cursor: 'crosshair', zIndex: 1, opacity: 0.9 }, p.style) }))
             ) })
               )
             )
@@ -1147,27 +1509,9 @@ window.__ModuleLoader__.load({
             const r = el.getBoundingClientRect()
             rects[el.getAttribute('data-stage-id')] = { x: r.left - cr.left + cont.scrollLeft, y: r.top - cr.top + cont.scrollTop, w: r.width, h: r.height }
           }
-          const lines = []
-          for (const e of edges) {
-            const a = rects[e.from], b = rects[e.to]
-            if (!a || !b) continue
-            const ax = a.x + a.w / 2, ay = a.y + a.h / 2, bx = b.x + b.w / 2, by = b.y + b.h / 2
-            let d
-            if (Math.abs(bx - ax) >= Math.abs(by - ay)) {
-              const right = bx >= ax
-              const x1 = right ? a.x + a.w : a.x
-              const x2 = right ? b.x : b.x + b.w
-              const k = (right ? 1 : -1) * 70
-              d = 'M ' + x1 + ' ' + ay + ' C ' + (x1 + k) + ' ' + ay + ', ' + (x2 - k) + ' ' + by + ', ' + x2 + ' ' + by
-            } else {
-              const down = by >= ay
-              const y1 = down ? a.y + a.h : a.y
-              const y2 = down ? b.y : b.y + b.h
-              const k = (down ? 1 : -1) * 50
-              d = 'M ' + ax + ' ' + y1 + ' C ' + ax + ' ' + (y1 + k) + ', ' + bx + ' ' + (y2 - k) + ', ' + bx + ' ' + y2
-            }
-            lines.push(d)
-          }
+          const routeNodes = Object.keys(rects).map((id) => ({ id, x: rects[id].x, y: rects[id].y, w: rects[id].w, h: rects[id].h }))
+          const lines = routeFlowEdges(routeNodes, edges, { layered: true, radius: 10, minGap: 24, portPad: 11 })
+            .filter(Boolean).map((r) => r.d)
           setFlowLines((prev) => (prev.length === lines.length && prev.every((v, i) => v === lines[i]) ? prev : lines))
         }
         let raf = null
@@ -1369,9 +1713,9 @@ window.__ModuleLoader__.load({
         h('div', { className: 'wm-card' },
           h('div', { className: 'wm-card-title' }, '阶段流程 / 并行关系 ', h('span', { className: 'wm-hint' }, '（列 = 层级；同列上下并列 = 可并行；箭头 = 完成后解锁 + 纪要给谁；点卡片切换该阶段查看）')),
           layerKeys.length ? h('div', { ref: flowRef, 'data-edges': JSON.stringify(edgeList), style: { position: 'relative', display: 'flex', gap: 38, alignItems: 'flex-start', overflowX: 'auto', padding: 38 } },
-            h('svg', { style: { position: 'absolute', left: 0, top: 0, pointerEvents: 'none', zIndex: 1, overflow: 'visible' }, width: 1, height: 1 },
+            h('svg', { style: { position: 'absolute', left: 0, top: 0, pointerEvents: 'none', zIndex: 3, overflow: 'visible' }, width: 1, height: 1 },
               h('defs', null, h('marker', { id: 'wm-run-arrow', viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 6, markerHeight: 6, orient: 'auto-start-reverse' }, h('path', { d: 'M 0 0 L 10 5 L 0 10 z', fill: 'var(--dsw-alias-brand-primary)' }))),
-              flowLines.map((d, i) => h('path', { key: i, d, fill: 'none', stroke: 'var(--dsw-alias-brand-primary)', strokeWidth: 1.05, markerEnd: 'url(#wm-run-arrow)' }))),
+              flowLines.map((d, i) => h('path', { key: i, d, fill: 'none', stroke: 'var(--dsw-alias-brand-primary)', strokeWidth: 1.15, strokeLinejoin: 'round', strokeLinecap: 'round', markerEnd: 'url(#wm-run-arrow)' }))),
             layerKeys.map((k, li) => h('div', { key: k, style: { display: 'flex', alignItems: 'flex-start', gap: 8 } },
               h('div', { style: { display: 'flex', flexDirection: 'column', gap: 38, minWidth: 250, maxWidth: 290 } },
                 layerGroups[k].map((st) => {
@@ -1464,9 +1808,12 @@ window.__ModuleLoader__.load({
       const [selected, setSelected] = useState(new Set())
       const [viewing, setViewing] = useState(null)
       const [confirm, setConfirm] = useState(null)
+      const [meetingConfirm, setMeetingConfirm] = useState(null)
       const [page, setPage] = useState(0)
       const [busyDelete, setBusyDelete] = useState(false)
       const [deleteError, setDeleteError] = useState('')
+      const [busyDeleteMeeting, setBusyDeleteMeeting] = useState(false)
+      const [deleteMeetingError, setDeleteMeetingError] = useState('')
       const totalPages = Math.max(1, Math.ceil(meetings.length / PAGE_SIZE))
       const curPage = Math.min(page, totalPages - 1)
       const pageItems = meetings.slice(curPage * PAGE_SIZE, (curPage + 1) * PAGE_SIZE)
@@ -1488,6 +1835,31 @@ window.__ModuleLoader__.load({
           setDeleteError(String((e && e.message) || e))
         } finally { setBusyDelete(false) }
       }
+      const doDeleteMeetings = async () => {
+        if (!meetingConfirm || busyDeleteMeeting) return
+        setBusyDeleteMeeting(true)
+        setDeleteMeetingError('')
+        try {
+          const r = await api.deleteMeetings(meetingConfirm.map((id) => id))
+          if (!r || !r.ok) { setDeleteMeetingError((r && r.error) || '删除会议失败'); return }
+          const data = (r && r.data) || {}
+          const deleted = Array.isArray(data.deleted) ? data.deleted : []
+          const failed = Array.isArray(data.failed) ? data.failed : []
+          if (deleted.length) {
+            setSelected((prev) => { const n = new Set(prev); deleted.forEach((id) => n.delete(id)); return n })
+          }
+          if (failed.length) {
+            setMeetingConfirm(failed.map((f) => f.id).filter(Boolean))
+            setDeleteMeetingError('部分会议未能删除：' + failed.map((f) => (f.id || '') + '（' + (f.error || '未知错误') + '）').join('；'))
+            return
+          }
+          setSelected(new Set())
+          setMeetingConfirm(null)
+          setDeleteMeetingError('')
+        } catch (e) {
+          setDeleteMeetingError(String((e && e.message) || e))
+        } finally { setBusyDeleteMeeting(false) }
+      }
 
       return h('div', null,
         viewing ? h(Modal, {
@@ -1508,11 +1880,21 @@ window.__ModuleLoader__.load({
         }, h('div', { className: 'wm-pre' }, '仅删除以下大会的全文底账：\n' + confirm.map((id) => '· ' + id).join('\n') + '\n\n只删 transcript.jsonl；结算纪要（minutes.md）保留。删除不可恢复。'),
         deleteError ? h('div', { className: 'wm-error', style: { position: 'static', marginTop: 8 } }, '⚠ ' + deleteError) : null) : null,
 
+        meetingConfirm ? h(Modal, {
+          title: '删除所选 ' + meetingConfirm.length + ' 场大会？', onClose: () => { if (!busyDeleteMeeting) { setDeleteMeetingError(''); setMeetingConfirm(null) } }, width: 600,
+          footer: [
+            h('button', { key: 'c', className: 'wm-btn', disabled: busyDeleteMeeting, onClick: () => { setDeleteMeetingError(''); setMeetingConfirm(null) } }, '取消'),
+            h('button', { key: 'd', className: 'wm-btn danger', disabled: busyDeleteMeeting, onClick: doDeleteMeetings }, busyDeleteMeeting ? '删除中…' : '确认删除'),
+          ],
+        }, h('div', { className: 'wm-pre' }, '将把以下大会的整条记录软删到隐藏目录 `.meetingtrash`：\n' + meetingConfirm.map((id) => { const m = meetings.find((x) => x.id === id); return '· ' + ((m && m.title) || id) + '（' + id + '）' }).join('\n') + '\n\n整条会议（minutes.md / meta.json / transcript.jsonl 等）会从「往期大会」消失。\n软删后保留 7 天，到期由插件启动/定时扫描自动清理；在自动清理前仍可在文件系统手动找回。\n请确认要删除这 ' + meetingConfirm.length + ' 场大会。'),
+        deleteMeetingError ? h('div', { className: 'wm-error', style: { position: 'static', marginTop: 8 } }, '⚠ ' + deleteMeetingError) : null) : null,
+
         h('div', { className: 'wm-card' },
           h('div', { className: 'wm-between', style: { marginBottom: 8 } },
             h('div', { className: 'wm-card-title', style: { margin: 0 } }, '往期大会'),
             h('div', { className: 'wm-flex' },
-              h('button', { className: 'wm-btn', disabled: selected.size === 0, onClick: () => setConfirm(Array.from(selected)) }, '删除所选底账（' + selected.size + '）'))),
+              h('button', { className: 'wm-btn', disabled: selected.size === 0, onClick: () => setConfirm(Array.from(selected)) }, '删除所选底账（' + selected.size + '）'),
+              h('button', { className: 'wm-btn danger', disabled: selected.size === 0, title: '把选中会议的整条记录软删到 .meetingtrash', onClick: () => { setDeleteMeetingError(''); setConfirm(null); setMeetingConfirm(Array.from(selected)) } }, '删除所选会议（' + selected.size + '）'))),
           meetings.length === 0 ? h('div', { className: 'wm-empty' }, '还没有往期大会。') : h('table', { className: 'wm-table' },
             h('thead', null, h('tr', null,
               h('th', { style: { width: 30 } }, h('input', { type: 'checkbox', checked: allSelected, 'aria-label': '全选', onChange: toggleAll })),
@@ -1537,7 +1919,7 @@ window.__ModuleLoader__.load({
         ),
         h('div', { className: 'wm-hint' }, retention ? ('底账保留策略：' + (retention.mode === 'never' ? '不自动清理' : retention.mode === 'immediate' ? '会议 CLOSED 后立即自动清理' : 'CLOSED 后保留 ' + retention.days + ' 天，到期自动清理（启动/定时扫描过期项）') + ' · 当前底账总量 ' + fmtBytes(retention.totalBytes) + (retention.maxBytes > 0 ? ' / 上限 ' + fmtBytes(retention.maxBytes) : '')) : '底账保留策略未读取'),
         retention && retention.overLimit ? h('div', { className: 'wm-warnbox' }, '⚠ 全文底账总量已超过上限 ' + fmtBytes(retention.maxBytes) + '，请勾选清理；插件不会擅自删除纪要。') : null,
-        h('div', { className: 'wm-hint' }, '提示：勾选后点「删除所选底账」——只删 transcript.jsonl，纪要 minutes.md 保留、大会记录保留；删除不可恢复。')
+        h('div', { className: 'wm-hint' }, '提示：勾选后点「删除所选底账」——只删 transcript.jsonl，纪要 minutes.md 保留、大会记录保留；点「删除所选会议」——整条会议软删到隐藏目录 .meetingtrash，从往期列表消失，保留 7 天后由插件启动/定时扫描自动清理；自动清理前仍可在文件系统手动找回。')
       )
     }
 
@@ -1622,7 +2004,7 @@ window.__ModuleLoader__.load({
         setRetrying(true)
         Promise.resolve(api.refresh()).then(() => setRetrying(false), () => setRetrying(false))
       }
-      const ver = String(status.version || '0.1.3').replace(/^v/, '')
+      const ver = String(status.version || '0.1.4').replace(/^v/, '')
       const pendingInbox = api.pendingInboxSummary ? api.pendingInboxSummary() : { total: 0, meetings: [] }
       let body
       if (!loaded) {
@@ -1780,6 +2162,12 @@ window.__ModuleLoader__.load({
     }
 
     return {
+      __flowRouting: {
+        roundedOrthogonalPath,
+        routeFlowEdges,
+        FLOW_PORT_SIZE,
+        FLOW_ROUTE_RADIUS,
+      },
       inject: ['slots'],
       apply(ctx) {
         if (typeof ctx.effect === 'function') ctx.effect(() => api.startLive())

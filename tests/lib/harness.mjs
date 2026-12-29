@@ -57,6 +57,7 @@ export async function createInstance({ dataDir = null, sessionIds = ['s-A', 's-B
   }
   const token = readFileSync(join(dir, 'dev-token.txt'), 'utf8')
   const dev = async (action, params = {}) => await raw(routes.get('/whalemeeting/api'), { method: 'POST', headers: { 'x-whalemeeting-token': token }, body: { do: action, ...params } }, undefined)
+  const ui = async (action, params = {}) => await raw(routes.get('/whalemeeting/ui'), { method: 'POST', headers: { 'content-type': 'application/json' }, body: { action, ...params } }, { principal: { kind: 'owner' } })
   async function callTool(name, sid, args = {}) {
     try {
       const raw = await tools.get(name).execute(args, { agent: box[sid].agent })
@@ -72,7 +73,7 @@ export async function createInstance({ dataDir = null, sessionIds = ['s-A', 's-B
   }
   function removeData() { try { rmSync(dir, { recursive: true, force: true }) } catch {} }
   function emit(event, ...args) { for (const fn of [...(eventHandlers.get(event) || [])]) { try { fn(...args) } catch {} } }
-  return { dir, routes, tools, box, dev, raw, callTool, dispose, removeData, emit, sessionIds, states }
+  return { dir, routes, tools, box, dev, ui, raw, callTool, dispose, removeData, emit, sessionIds, states }
 }
 
 function contentText(m) {

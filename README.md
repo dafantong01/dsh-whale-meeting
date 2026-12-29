@@ -5,7 +5,7 @@
 > DSH 的每个会话都很强，但默认情况下它们各干各的：一个会话从调研、设计、写码到自检全包，越跑越长，上下文越背越重，容易在一个方向上越走越偏；想让另一个会话搭把手，又得你复制、转述、来回催。
 > **鲸鱼娘大会**把多会话协作做成插件基础设施——有议程、有主持、有阶段、有纪要、有恢复，也有你始终握着的方向盘。
 
-当前版本：**0.1.3** · 项目仓库：<https://github.com/dafantong01/dsh-whale-meeting>
+当前版本：**0.1.4** · 项目仓库：<https://github.com/dafantong01/dsh-whale-meeting>
 
 ## 为什么需要它
 
@@ -30,14 +30,14 @@
 
 1. **你来定会**：选标题、整体目标、阶段（每个阶段有目标、可选主持人、成员、时限与特殊要求），用连线把阶段串成 DAG；选定哪些主会话参会。**也可以让一个主会话代你筹备并建立大会**：只要对它说清目标、阶段与参会成员，由它借助宿主已有的工具（如终端 / 脚本 / 文件读取）调用插件自己的大会接口，按结构化配置建立并启动——不需要独立工具（这是插件自己的建会接口，不是 DSH 宿主内置的“建会工具”）。代建人只是你的代理，仍受成员/主持人校验、DAG 与时限规则、会话独占锁与等待队列约束，也不能自行新建会话或添加不存在的主会话。
 2. **成员收到 Agenda**：阶段开始，每位成员收到包含大会目标、阶段目标、通用说明、成员与默认规范的开场 Summary。
-3. **在阶段内协作**：成员用 `conference_send` 发消息、`conference_wait` 收消息，主持人用 `conference_status` 看状态；需要共享时开启公开池；需要催办时可插话；所有对话与阶段进展都有记录。
+3. **在阶段内协作**：成员用 `conference_send` 发消息、`conference_wait` 收消息，主持人用 `conference_status` 看状态；需要共享时开启公开池；需要催办时可插话；所有对话与阶段进展都有记录。任何参过会的会话都可以用只读工具 `conference_history` 查自己参会的往期大会纪要路径（支持关键词、年月与分页）。
 4. **主持人收尾**：阶段目标达成，主持人调用 `conference_complete` 提交阶段纪要与结果；正常完成自动开启下游阶段（下游 Agenda 会带上上一阶段的纪要）。
-5. **自动结算**：全部阶段完成，自动生成大会 `minutes.md`（收录各阶段纪要）与 `meta.json`；随时可在 Web 往期大会回看。
+5. **自动结算**：全部阶段完成，自动生成大会 `minutes.md`（收录各阶段纪要）与 `meta.json`；随时可在 Web 往期大会回看，会话也可用 `conference_history` 找到自己参会的纪要路径。
 
 ## 安装 / 更新
 
 ```bash
-dsh plugin --profile <你的 profile> add dsh-whale-meeting@0.1.3
+dsh plugin --profile <你的 profile> add dsh-whale-meeting@0.1.4
 ```
 
 同版本重装请先 remove 再 add。安装后在 DSH 中刷新页面；插件列表里只有一个「鲸鱼娘大会」条目（虎鲸图标）。若图标或标题没有刷新，先在插件管理里停用再启用该行；仍不更新再重启 DSH。
@@ -71,6 +71,7 @@ dsh plugin --profile <你的 profile> add dsh-whale-meeting@0.1.3
 | `conference_send` | 本阶段成员 | 发会议消息（公开池开启时 `to:"all"` 不填 visibility 默认 public；指定会话默认私聊）、`interject:true` 插话催办、可选 `threadId` |
 | `conference_wait` | 本阶段成员 | 取回发给自己的消息；无消息会提示结束本轮，有新消息时插件会唤醒你 |
 | `conference_status` | 任一参会成员 | 查看当前大会与阶段状态、成员、未读数 |
+| `conference_history` | 任一有参会历史的会话 | 只读查询本人有参会的已结束大会（未被删除）的最终纪要路径；可选 `keyword`（匹配标题与纪要正文，不区分大小写）、`month`（`YYYY-MM` 本地年月）、`page`（默认 1）；固定每页最多 5 条分页返回 `id/title/closedAt/minutesPath`，不返回正文 |
 | `conference_public` | 本阶段成员（公开池开启时） | 读取公开池：latest / unread / thread / range + 分页游标 |
 | `conference_complete` | 当前阶段主持人 | 提交阶段纪要与结果并收尾本阶段；目标未全达成但有可交接成果时用 `partial` 并填 `partialReason`（不会暂停） |
 
@@ -110,16 +111,17 @@ dsh plugin --profile <你的 profile> add dsh-whale-meeting@0.1.3
 
 ### Web 工作台
 
-- **新建大会**：选择候选主会话（自动过滤空会话与子代理），配置阶段、DAG 连线、时限、特殊要求、公开池与提醒周期；阶段卡片显示所在层级，成员选择会实时提示同层并行冲突，保存阶段与创建/启动时拦截冲突（改对后解除）。
-- **运行视图**：阶段进度与计时条、消息队列与发送状态、用户待阅（答复/已知悉）、发送用户消息、暂停/继续/紧急停止、重载/跳过/收尾。
+- **新建大会**：选择候选主会话（自动过滤空会话与子代理），配置阶段、DAG 连线、时限、特殊要求、公开池与提醒周期；阶段卡片显示所在层级，成员选择会实时提示同层并行冲突，保存阶段与创建/启动时拦截冲突（改对后解除）。阶段流程连线为**圆角正交折线箭头**，自动绕开卡片、端口分开不叠线；拖拽连线时预览线从按下的接口点出发，四边接口点为小圆点。
+- **运行视图**：阶段进度与计时条、消息队列与发送状态、用户待阅（答复/已知悉）、发送用户消息、暂停/继续/紧急停止、重载/跳过/收尾；阶段流程图使用同一套圆角正交避障连线与分道箭头。
 - **成员真实状态**：`running` / `waiting_approval` / `waiting_user` / `idle` / `done` / `stale`；等待用户授权或输入时有提示横幅，插件不会代批或代答。
-- **往期大会**：查看已结算纪要、底账与保留策略/总量提示。
+- **往期大会**：查看已结算纪要、底账与保留策略/总量提示；「删除所选底账」只直删 `transcript.jsonl`、保留纪要与大会记录；「删除所选会议」二次确认后把整条会议软删到 `.meetingtrash` 回收站（仅允许已结束大会），回收站条目保留 7 天后由启动/定时扫描自动清理。
 - **控制台**：按大会筛选的事件记录，便于排查与回看。
 
 ### 底账与保留期
 
 - 默认保留 transcript 7 天；底账总量默认上限 200MB，Web 往期页显示策略与总量并在超限时提示。
 - 清理只删 `transcript.jsonl`，`minutes.md` 与 `meta.json` 保留。
+- 整会软删（仅限已结束大会）移入数据目录的 `.meetingtrash/<meetingId>__<时间戳>/`，默认保留 7 天后自动永久清理；未到期前可由文件系统手动找回。被软删的大会不出现在往期列表与 `conference_history` 中。
 
 ## 默认规范（所有大会自带，随 Conference Summary 发出）
 
@@ -135,14 +137,15 @@ dsh plugin --profile <你的 profile> add dsh-whale-meeting@0.1.3
 - 环境变量：
   - `WHALEMEETING_DATA_DIR`：数据目录，默认 `<DSH_HOME>/whalemeeting-data`。
   - `WHALEMEETING_TRANSCRIPT_RETENTION_DAYS`：transcript 保留天数，默认 `7`；`never`/`off`/`false`/`0` 关闭；`immediate`/`now`/`0s` 立即清理；可小数。
-  - `WHALEMEETING_TRANSCRIPT_MAX_MB`：底账总量提示阈值，默认 `200`；`0` 表示不限。
-  - `WHALEMEETING_TRANSCRIPT_SWEEP_MS`：清理周期，默认 `3600000` 毫秒。
+- `WHALEMEETING_TRANSCRIPT_MAX_MB`：底账总量提示阈值，默认 `200`；`0` 表示不限。
+- `WHALEMEETING_TRANSCRIPT_SWEEP_MS`：清理周期，默认 `3600000` 毫秒。
+- `WHALEMEETING_TRASH_RETENTION_MS`：整会软删回收站条目的保留时长，默认 7 天（毫秒）。
 
 ## 数据与隐私
 
-- 所有数据保存在 DSH 数据目录下的 `whalemeeting-data/meetings/<meetingId>/`，包含 `state.json`（检查点）、`minutes.md`、`meta.json`、`transcript.jsonl`。
+- 所有数据保存在 DSH 数据目录下的 `whalemeeting-data/meetings/<meetingId>/`，包含 `state.json`（检查点）、`minutes.md`、`meta.json`、`transcript.jsonl`；整会软删的会议移至同级的 `.meetingtrash/<meetingId>__<时间戳>/`，到期自动清理。
 - 插件不向外部服务上传会议内容；消息正文、待阅与纪要只保存在本地数据目录。公开池内容仅在本会成员间按权限可见。
-- 清理 transcript 不会删除大会纪要与结算元数据。
+- 清理 transcript 不会删除大会纪要与结算元数据；整会软删到期会连同该会议的纪要、元数据与目录一起永久清理，请确认后再删除。
 
 ## 兼容性与已知限制
 

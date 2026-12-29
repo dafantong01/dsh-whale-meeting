@@ -11,7 +11,7 @@ export const name = 'whalemeeting'
 export const inject = ['tools', 'agents', 'webServer', 'sessionController']
 
 const HERE = dirname(fileURLToPath(import.meta.url))
-const PLUGIN_VERSION = '0.1.3'
+const PLUGIN_VERSION = '0.1.4'
 const DATA_ROOT = process.env.WHALEMEETING_DATA_DIR || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'whalemeeting-data')
 const DEV_TOKEN = randomBytes(18).toString('hex')
 const MAX_MESSAGES_PER_WAIT = 5
@@ -29,6 +29,9 @@ const _transcriptMaxNum = Number(_transcriptMaxRaw)
 const TRANSCRIPT_MAX_MB = (_transcriptMaxRaw === undefined || String(_transcriptMaxRaw).trim() === '' || !Number.isFinite(_transcriptMaxNum) || _transcriptMaxNum < 0) ? 200 : _transcriptMaxNum
 const TRANSCRIPT_MAX_BYTES = Math.round(TRANSCRIPT_MAX_MB * 1024 * 1024)
 const TRANSCRIPT_SWEEP_INTERVAL_MS = Math.max(50, Number(process.env.WHALEMEETING_TRANSCRIPT_SWEEP_MS) || 3600000)
+// Whole-meeting soft delete: keep trashed meeting dirs for a week, then purge on sweep/startup.
+const TRASH_RETENTION_MS = Math.max(50, Number(process.env.WHALEMEETING_TRASH_RETENTION_MS) || 7 * 24 * 60 * 60 * 1000)
+const MEETING_TRASH_DIR = join(DATA_ROOT, '.meetingtrash')
 const TIME_TICK_MS = Math.max(20, Number(process.env.WHALEMEETING_TIME_TICK_MS) || 5000)
 const TIME_MIN_GAP_MS = Math.max(0, Number(process.env.WHALEMEETING_TIME_MIN_GAP_MS) || 5 * 60 * 1000)
 const HOST_IDLE_MS = Math.max(20, Number(process.env.WHALEMEETING_HOST_IDLE_MS) || 5 * 60 * 1000)
@@ -177,6 +180,7 @@ export function apply(ctx) {
     recoveryReport: null,
     cleanupTimers: new Map(),
     cleanupReport: null,
+    trashCleanupReport: null,
   }
   let recoveryPromise = null
   const uid = (prefix) => `${prefix}-${randomUUID().slice(0, 8)}`
@@ -1111,6 +1115,7 @@ export function apply(ctx) {
       report.errors.push({ error: String(e && e.stack ? e.stack : e) })
     } finally {
       try { pruneExpiredTranscripts('startup') } catch { /* ignore */ }
+      try { pruneExpiredMeetingTrash('startup') } catch { /* ignore */ }
       report.doneAt = new Date().toISOString()
       S.recoveryDone = true
     }
@@ -1581,8 +1586,8 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
       ...specialLines,
       ...(preds.length ? ['', '直接前驱阶段纪要：', ...predLines] : []),
       ...(m.enable_public_pool
-        ? ['- 会议工具：conference_send 发消息 / conference_wait 收消息 / conference_status 看状态 / conference_public 读公开池（本会已开启公开池；多阶段并行时读公开池要带 stageId）。']
-        : ['- 会议工具：conference_send 发消息（本会未开启公开池：只能用 private 并明确指定接收方，不允许 public）/ conference_wait 收消息 / conference_status 看状态；conference_public 不可用。']),
+        ? ['- 会议工具：conference_send 发消息 / conference_wait 收消息 / conference_status 看状态 / conference_history 只读查你参会的往期大会纪要路径 / conference_public 读公开池（本会已开启公开池；多阶段并行时读公开池要带 stageId）。']
+        : ['- 会议工具：conference_send 发消息（本会未开启公开池：只能用 private 并明确指定接收方，不允许 public）/ conference_wait 收消息 / conference_status 看状态 / conference_history 只读查你参会的往期大会纪要路径；conference_public 不可用。']),
       '- 用户沟通：需要用户回答、确认或授权时，优先使用 ask_user_question 工具；需要给用户留言或提交待阅（不要求马上回答）时，用 conference_send 的 to:"user"（进入用户待阅，会在鲸鱼娘大会面板顶部醒目提示，用户可答复或已知悉）。不要只在普通回复正文里向用户提问或等待用户切屏。',
       ...(stage.hostSessionId
         ? ['- 主持人收尾：当本阶段目标已达成或需要结束时，由本阶段主持人调用 conference_complete 提交阶段结果与阶段纪要（result 默认 completed，可选 partial/abandoned/failed/blocked；summary 必填且非空，partial 还必须填 partialReason：目标未全达成但有可交接的部分成果就用 partial，并在 partialReason 写清还差什么/为什么/下游需注意什么；不要用 completed 掩盖已知缺口，也不要把有部分成果的直接判 abandoned/failed）。completed/partial 会把阶段标为 COMPLETED，并自动开启下游阶段或自动完成大会收尾；abandoned/failed/blocked 会把阶段标为 STOPPED，大会自动暂停等待用户处理。只有本阶段主持人可调用；其他成员不要调用。']
@@ -2056,6 +2061,102 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
         edges: m.edges,
         you: sid ? { sessionId: sid, isMember: ids.includes(sid), roles } : null,
         unread: ids.includes(sid) ? (m.inbox[sid] || []).length : 0,
+      })
+    },
+  })
+
+  // Read-only past-meeting lookup: list only meetings this caller attended, with minutes file paths (never minutes body).
+  reg({
+    name: 'conference_history',
+    description: '只读查询：列出你本人有参会的已结束大会（最终纪要已生成、未被用户删除）及各自 minutes.md 文件的绝对路径。只返回列表与路径，不返回纪要正文。可选 keyword（匹配标题和纪要正文，不区分大小写）、month（YYYY-MM 本地年月）、page（页码，从1开始，默认1）；始终分页返回，每页最多 5 条，先过滤/按结束时间倒序再分页。请自行用文件读取工具打开 minutesPath 查看。',
+    parameters: {
+      type: 'object',
+      properties: {
+        keyword: { type: 'string', description: '可选关键词；不区分大小写，匹配大会标题与最终纪要 minutes.md 正文' },
+        month: { type: 'string', description: '可选年月，格式 YYYY-MM；按大会结束时间的本地年月过滤' },
+        page: { type: 'integer', minimum: 1, description: '可选页码，从 1 开始，默认 1；每页最多 5 条' },
+      },
+      required: [],
+    },
+    output: TEXT_OUTPUT,
+    execute: async (_args, exec) => {
+      if (recoveryPromise) await recoveryPromise
+      const sid = sidOf(exec.agent)
+      if (!sid) return JSON.stringify({ ok: false, meetings: [], error: '无法识别当前会话' })
+      const args = _args && typeof _args === 'object' ? _args : {}
+      let page = 1
+      if (args.page !== undefined && args.page !== null && String(args.page).trim() !== '') {
+        const pn = Number(args.page)
+        if (!Number.isInteger(pn) || pn < 1) return JSON.stringify({ ok: false, error: 'page 必须是 ≥1 的整数（默认 1）', meetings: [] })
+        page = pn
+      }
+      let keyword = ''
+      if (args.keyword !== undefined && args.keyword !== null) {
+        if (typeof args.keyword !== 'string') return JSON.stringify({ ok: false, error: 'keyword 必须是字符串', meetings: [] })
+        keyword = args.keyword.trim().toLowerCase()
+      }
+      let month = ''
+      if (args.month !== undefined && args.month !== null && String(args.month).trim() !== '') {
+        const mv = String(args.month).trim()
+        if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(mv)) return JSON.stringify({ ok: false, error: 'month 格式必须为 YYYY-MM', meetings: [] })
+        month = mv
+      }
+      const PAGE_SIZE = 5
+      const emptyResult = () => JSON.stringify({
+        ok: true, page, pageSize: PAGE_SIZE, total: 0, totalPages: 0, hasMore: false, meetings: [],
+        note: '仅返回你本人有参会的已结束大会（未被用户删除）的最终纪要路径；不返回正文。请用文件读取工具打开 minutesPath 查看。当前没有符合条件的记录。',
+      })
+      const root = join(DATA_ROOT, 'meetings')
+      let names = []
+      try { names = readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name) } catch { return emptyResult() }
+      const all = []
+      for (const name of names) {
+        if (!/^[a-zA-Z0-9_-]+$/.test(name)) continue
+        try {
+          const dir = join(root, name)
+          const metaPath = join(dir, 'meta.json')
+          const minutesPath = join(dir, 'minutes.md')
+          if (!existsSync(metaPath) || !existsSync(minutesPath)) continue
+          const meta = JSON.parse(readFileSync(metaPath, 'utf8'))
+          if (meta && meta.state && meta.state !== 'CLOSED') continue
+          const sidOfMember = (m) => (typeof m === 'string' ? m : m && m.sessionId)
+          let attended = Array.isArray(meta?.members) && meta.members.some((m) => sidOfMember(m) === sid)
+          if (!attended && Array.isArray(meta?.stages)) {
+            attended = meta.stages.some((st) => st && (st.hostSessionId === sid || (Array.isArray(st.members) && st.members.some((m) => sidOfMember(m) === sid))))
+          }
+          if (!attended) continue
+          const title = meta.title || '(未命名大会)'
+          const closedAt = meta.closedAt || meta.endedAt || null
+          let minutesText = ''
+          if (keyword) minutesText = readFileSync(minutesPath, 'utf8')
+          all.push({
+            item: { id: meta.id || name, title, closedAt, minutesPath },
+            minutesText,
+          })
+        } catch { /* skip unreadable history entry */ }
+      }
+      all.sort((a, b) => (Number(b.item.closedAt) || 0) - (Number(a.item.closedAt) || 0))
+      const localMonth = (ms) => {
+        const d = new Date(Number(ms))
+        return String(d.getFullYear()) + '-' + String(d.getMonth() + 1).padStart(2, '0')
+      }
+      let filtered = all
+      if (keyword) filtered = filtered.filter((x) => (x.item.title + '\n' + x.minutesText).toLowerCase().includes(keyword))
+      if (month) filtered = filtered.filter((x) => x.item.closedAt !== null && Number.isFinite(Number(x.item.closedAt)) && localMonth(x.item.closedAt) === month)
+      const total = filtered.length
+      const totalPages = Math.ceil(total / PAGE_SIZE)
+      const start = (page - 1) * PAGE_SIZE
+      const pageItems = filtered.slice(start, start + PAGE_SIZE).map((x) => x.item)
+      const hasMore = page * PAGE_SIZE < total
+      return JSON.stringify({
+        ok: true,
+        page,
+        pageSize: PAGE_SIZE,
+        total,
+        totalPages,
+        hasMore,
+        meetings: pageItems,
+        note: '仅返回你本人有参会的已结束大会（未被用户删除）的最终纪要路径；不返回正文。请用文件读取工具打开 minutesPath 查看。' + (pageItems.length === 0 ? ' 当前页没有结果；可调整 page / keyword / month。' : ''),
       })
     },
   })
@@ -2944,6 +3045,75 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
     }
     return { ok: true, deleted }
   }
+  // Purge whole-meeting soft-deleted entries from DATA_ROOT/.meetingtrash after the retention window.
+  function pruneExpiredMeetingTrash(reason) {
+    const res = { at: new Date().toISOString(), reason: reason || 'sweep', deleted: [], checked: 0, errors: [] }
+    if (!existsSync(MEETING_TRASH_DIR)) { S.trashCleanupReport = res; return res }
+    let entries = []
+    try { entries = readdirSync(MEETING_TRASH_DIR, { withFileTypes: true }) } catch (e) {
+      res.errors.push(String(e?.message || e))
+      S.trashCleanupReport = res
+      return res
+    }
+    const now = Date.now()
+    for (const ent of entries) {
+      const name = ent.name
+      if (name.startsWith('.')) continue
+      const full = join(MEETING_TRASH_DIR, name)
+      try {
+        res.checked += 1
+        const mt = /__(\d+)$/.exec(name)
+        let when = mt ? Number(mt[1]) : null
+        if (when === null || !Number.isFinite(when)) {
+          try { when = statSync(full).mtimeMs } catch { when = null }
+        }
+        if (when !== null && now - when >= TRASH_RETENTION_MS) {
+          rmSync(full, { recursive: true, force: true })
+          res.deleted.push(name)
+        }
+      } catch (e) { res.errors.push({ name, error: String(e?.message || e) }) }
+    }
+    S.trashCleanupReport = res
+    return res
+  }
+  function handleDeleteMeetings(body) {
+    const ids = Array.isArray(body.ids) ? body.ids : []
+    const deleted = []
+    const failed = []
+    const seen = new Set()
+    for (const rawId of ids) {
+      if (typeof rawId !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(rawId)) { failed.push({ id: String(rawId), error: 'invalid meeting id' }); continue }
+      if (seen.has(rawId)) continue
+      seen.add(rawId)
+      const dir = join(DATA_ROOT, 'meetings', rawId)
+      const metaPath = join(dir, 'meta.json')
+      const liveNow = S.meetings.get(rawId)
+      if (liveNow && liveNow.state !== 'CLOSED') {
+        failed.push({ id: rawId, error: 'only CLOSED meetings can be deleted' })
+        continue
+      }
+      if (!existsSync(metaPath)) { failed.push({ id: rawId, error: 'meeting not found' }); continue }
+      let meta
+      try { meta = JSON.parse(readFileSync(metaPath, 'utf8')) } catch { failed.push({ id: rawId, error: 'meta unreadable' }); continue }
+      const live = S.meetings.get(rawId)
+      if ((live && live.state !== 'CLOSED') || (meta.state && meta.state !== 'CLOSED')) {
+        failed.push({ id: rawId, error: 'only CLOSED meetings can be deleted' })
+        continue
+      }
+      try {
+        mkdirSync(MEETING_TRASH_DIR, { recursive: true })
+        let stamp = Date.now()
+        let dest = join(MEETING_TRASH_DIR, `${rawId}__${stamp}`)
+        while (existsSync(dest)) { stamp += 1; dest = join(MEETING_TRASH_DIR, `${rawId}__${stamp}`) }
+        renameSync(dir, dest)
+        if (live && live.state === 'CLOSED') S.meetings.delete(rawId)
+        const ct = S.cleanupTimers.get(rawId)
+        if (ct) { try { clearTimeout(ct) } catch { /* ignore */ } S.cleanupTimers.delete(rawId) }
+        deleted.push(rawId)
+      } catch (e) { failed.push({ id: rawId, error: String(e?.message || e) }) }
+    }
+    return { ok: true, deleted, failed }
+  }
   async function handleUiAction(body) {
     if (recoveryPromise) await recoveryPromise
     const action = String(body.action || body.do || '')
@@ -2962,6 +3132,7 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
     if (action === 'set_stage_time_limit') return await handleSetStageTimeLimit(body)
     if (action === 'retry_recovery') return await handleRetryRecovery(body)
     if (action === 'delete_transcripts') return handleDeleteTranscripts(body)
+    if (action === 'delete_meetings') return handleDeleteMeetings(body)
     if (action === 'debug_sessions') {
       try { const sc = ctx.sessionController || (typeof ctx.get === 'function' ? ctx.get('sessionController') : undefined); const res = await sc.list({}, AbortSignal.timeout(4000)); return { ok: true, sessions: res } } catch (e) { return { ok: false, error: String(e?.message || e) } }
     }
@@ -3095,6 +3266,7 @@ async function dispatchSend(m, { fromId, stageIdRaw, rawTo, bodyRaw, visibilityR
   cleanupSweepTimer = setInterval(() => {
     if (disposed || !S.recoveryDone) return
     try { pruneExpiredTranscripts('sweep') } catch { /* ignore */ }
+    try { pruneExpiredMeetingTrash('sweep') } catch { /* ignore */ }
   }, TRANSCRIPT_SWEEP_INTERVAL_MS)
   try { if (cleanupSweepTimer && typeof cleanupSweepTimer.unref === 'function') cleanupSweepTimer.unref() } catch { /* ignore */ }
   // Async startup recovery after tools/routes/listener are registered; handlers await this promise before acting.
