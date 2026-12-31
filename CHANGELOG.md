@@ -1,5 +1,13 @@
 # 更新日志
 
+## 0.1.5 — 2027-01-01
+
+- **高风险修复**：修复冷唤醒闲置成员丢失标准预设工具——`ensureAgent` 原先尝试的 `sessionController.resume` 在宿主公共 service 上不存在，回落到裸 `agents.resume` 而跳过 preset composition；改为优先调用 `sessionController.resolveAgent(sid)`（返回 `{agent}` / `{error}`），解包 agent、把错误转为明确异常，保留旧 `resume` surface 兼容，裸 `agents.resume` 仅作最后兜底。此前已受影响的在线会话需重启 DSH 或重新打开会话恢复标准工具。
+- 声明宿主要求：`package.json` 新增 `engines.dsh` 为 `>=0.3.0-rc.1 <0.4.0-0`；支持 DSH 0.3.0-rc.1 及之后的 0.3.x，DSH 0.4.x（含 0.4.0-rc.1）会被宿主判定为不兼容；README 同步。
+- 暂停提示：运行视图 `stage_result` 自动暂停改为 sticky 红框浮顶（与 `recovery_check` 一致）；保留 `network_outage`、`recovery_check`、`lock_conflict` 等原有浮顶提示及等待授权/等待用户输入/用户手动暂停的原横幅；不新增跨页签横幅。
+- 测试：新增 `tests/cold-wake.mjs`（冷唤醒走 `resolveAgent`、零裸 `agents.resume`、Agenda 正常送达）与 `tests/ui-banners.mjs`，全程 14 套离线测试全部通过。
+- 文档：README 更新到 0.1.5；RELEASE_NOTES 附置顶高风险提醒与 0.1.5 高风险修复项，并按发版口径保留 0.1.4 / 0.1.3 / 0.1.2 / 0.1.1 / 0.1.0 旧版本内容。
+
 ## 0.1.4 — 2026-12-29
 
 - 新增往期大会整会软删：往期列表新增「删除所选会议（N）」，二次确认后将整条会议目录软删至数据目录的 `.meetingtrash/<meetingId>__<时间戳>/`；仅允许 `CLOSED` 大会，活动/暂停/草稿会被拒绝并明确报错；成功移动后从往期列表与内存会议表移除并清理旧底账定时器。

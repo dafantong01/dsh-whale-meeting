@@ -6,7 +6,7 @@ import { join } from 'node:path'
 
 let applyPlugin = null
 
-export async function createInstance({ dataDir = null, sessionIds = ['s-A', 's-B', 's-C'], presets = {}, states = {} } = {}) {
+export async function createInstance({ dataDir = null, sessionIds = ['s-A', 's-B', 's-C'], presets = {}, states = {}, cold = [], resolveErrors = {} } = {}) {
   const dir = dataDir || mkdtempSync(join(tmpdir(), 'wm-test-'))
   process.env.WHALEMEETING_DATA_DIR = dir
   if (!applyPlugin) {
@@ -18,6 +18,9 @@ export async function createInstance({ dataDir = null, sessionIds = ['s-A', 's-B
   const cleanups = []
   const eventHandlers = new Map()
   const box = {}
+  const warm = new Set(sessionIds.filter((sid) => !cold.includes(sid)))
+  const resolveCalls = []
+  const bareResumeCalls = []
   for (const sid of sessionIds) {
     const cell = { msgs: [], steers: [], followups: [] }
     cell.agent = {
@@ -32,10 +35,25 @@ export async function createInstance({ dataDir = null, sessionIds = ['s-A', 's-B
   for (const sid of sessionIds) if (!states[sid]) states[sid] = {}
   const ctx = {
     tools: { register(d) { tools.set(d.name, d); return () => { tools.delete(d.name) } } },
-    agents: { get: (sid) => box[sid]?.agent },
+    agents: {
+      get: (sid) => warm.has(sid) ? box[sid]?.agent : undefined,
+      async resume(opts) {
+        const sid = opts?.resumeSessionId || opts?.sessionId || ''
+        bareResumeCalls.push(sid)
+        warm.add(sid)
+        return { agent: box[sid]?.agent }
+      },
+    },
     sessionController: {
       async list() { return { items: sessionIds.map((sid) => ({ sessionId: sid, running: !!stateOf(sid).running, blank: false, agentPreset: presets[sid] || 'standard', projections: { values: { title: sid } } })) } },
       async state({ sessionId }) { const s = stateOf(sessionId); return { running: !!s.running, pendingInput: Array.isArray(s.pendingInput) ? s.pendingInput.slice() : [] } },
+      async resolveAgent(sid) {
+        resolveCalls.push(sid)
+        if (resolveErrors[sid]) return { error: resolveErrors[sid] }
+        if (!box[sid]) return { error: new Error('session not found: ' + sid) }
+        warm.add(sid)
+        return { agent: box[sid].agent }
+      },
     },
     webServer: { register(d) { routes.set(d.path, d); return () => { routes.delete(d.path) } } },
     get(n) {
@@ -73,7 +91,7 @@ export async function createInstance({ dataDir = null, sessionIds = ['s-A', 's-B
   }
   function removeData() { try { rmSync(dir, { recursive: true, force: true }) } catch {} }
   function emit(event, ...args) { for (const fn of [...(eventHandlers.get(event) || [])]) { try { fn(...args) } catch {} } }
-  return { dir, routes, tools, box, dev, ui, raw, callTool, dispose, removeData, emit, sessionIds, states }
+  return { dir, routes, tools, box, dev, ui, raw, callTool, dispose, removeData, emit, sessionIds, states, resolveCalls, bareResumeCalls }
 }
 
 function contentText(m) {

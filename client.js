@@ -1684,7 +1684,7 @@ window.__ModuleLoader__.load({
           (meeting.lockConflicts || []).map((c) => { const holder = api.getMeeting(c.heldBy); return h('div', { key: c.sessionId + '|' + c.heldBy, className: 'wm-hint', style: { marginTop: 2 } }, nameOf(c.sessionId) + '（' + shortSid(c.sessionId) + '）← 被 ' + (holder ? '「' + holder.title + '」' : '') + ' 占用 · heldBy: ' + c.heldBy) }),
           h('div', { style: { marginTop: 6 } }, h('button', { className: 'wm-btn small', disabled: !!acting, onClick: () => runAction('stop', () => api.stopMeeting(meeting.id)) }, acting === 'stop' ? '取消中…' : '取消等待（停止大会）'))) : null,
 
-        pausedStage ? h('div', { style: { border: '1px solid var(--dsw-alias-state-error-primary)', borderRadius: 9, padding: '10px 14px', marginBottom: 14, background: 'var(--dsw-alias-bg-layer-2)' } },
+        pausedStage ? h('div', { className: 'wm-warnbox', style: { border: '1px solid var(--dsw-alias-state-error-primary)' } },
           h('div', { style: { fontWeight: 600, fontSize: 13, color: 'var(--dsw-alias-state-error-primary)' } }, '⏸ 自动暂停（stage_result）——阶段「' + pausedStage.title + '」结果为「' + pauseResultLabel + '」'),
           h('div', { className: 'wm-hint', style: { marginTop: 2 } }, '该阶段已 STOPPED，后续阶段暂不开始。请选择：重载（清空旧纪要并重试本阶段）/ 跳过（标为 SKIPPED，下游继续，原摘要清空）。只有所有阶段都结束收尾后，才可点收尾大会。'),
           h('div', { className: 'wm-flex', style: { marginTop: 6 } },
@@ -2004,7 +2004,7 @@ window.__ModuleLoader__.load({
         setRetrying(true)
         Promise.resolve(api.refresh()).then(() => setRetrying(false), () => setRetrying(false))
       }
-      const ver = String(status.version || '0.1.4').replace(/^v/, '')
+      const ver = String(status.version || '0.1.5').replace(/^v/, '')
       const pendingInbox = api.pendingInboxSummary ? api.pendingInboxSummary() : { total: 0, meetings: [] }
       let body
       if (!loaded) {

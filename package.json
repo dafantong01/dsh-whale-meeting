@@ -1,6 +1,6 @@
 {
   "name": "dsh-whale-meeting",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "author": "DaFanTong",
   "license": "MIT",
   "repository": {
@@ -13,6 +13,7 @@
   },
   "description": "鲸鱼娘大会：多会话协作大会插件（宿主机：会议工具/阶段 DAG/独占锁/消息与恢复 + 真实数据界面：新建大会/运行视图/往期大会/控制台；默认规范含各主会话平等对话）",
   "keywords": ["dsh", "dsh-plugin", "deepseek-harness", "multi-agent", "meeting", "collaboration"],
+  "engines": { "dsh": ">=0.3.0-rc.1 <0.4.0-0" },
   "type": "module",
   "icon": "./icon.png",
   "exports": {

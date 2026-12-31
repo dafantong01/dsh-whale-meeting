@@ -11,7 +11,7 @@ export const name = 'whalemeeting'
 export const inject = ['tools', 'agents', 'webServer', 'sessionController']
 
 const HERE = dirname(fileURLToPath(import.meta.url))
-const PLUGIN_VERSION = '0.1.4'
+const PLUGIN_VERSION = '0.1.5'
 const DATA_ROOT = process.env.WHALEMEETING_DATA_DIR || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'whalemeeting-data')
 const DEV_TOKEN = randomBytes(18).toString('hex')
 const MAX_MESSAGES_PER_WAIT = 5
@@ -1128,7 +1128,24 @@ export function apply(ctx) {
     const a = typeof agents.get === 'function' ? agents.get(sid) : undefined
     if (a) return a
     const sc = ctx.sessionController || (typeof ctx.get === 'function' ? ctx.get('sessionController') : undefined)
-    if (sc && typeof sc.resume === 'function') return sc.resume(sid)
+    // DSH's public sessionController exposes resolveAgent(sessionId) -> { agent } | { error };
+    // it resumes through the controller with agentOptions + preset composition.setup, so tools survive.
+    if (sc && typeof sc.resolveAgent === 'function') {
+      const r = await sc.resolveAgent(sid)
+      if (r && r.agent) return r.agent
+      if (r && r.error) {
+        const err = r.error
+        throw err instanceof Error ? err : new Error(String(err?.message || err))
+      }
+      if (r && r.ctx) return r
+      throw new Error('sessionController.resolveAgent returned no agent')
+    }
+    // Legacy / test double fallback: resume() on some older surfaces returned the agent directly.
+    if (sc && typeof sc.resume === 'function') {
+      const r = await sc.resume(sid)
+      return r && r.agent ? r.agent : r
+    }
+    // Last resort only. Bare agents.resume skips preset setup (cold sessions lose standard tools).
     const h = await agents.resume({ resumeSessionId: sid })
     S.handles.set(sid, h)
     return h.agent
